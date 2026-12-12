@@ -36,6 +36,9 @@ class ScrapedProduct:
     price: str = ""
     description: str = ""
     photo_url: str = ""
+    rating: str = ""
+    reviews_count: int = 0
+    resolved_url: str = ""
     blocked: bool = False
     error: str = ""
 
@@ -97,6 +100,18 @@ def _extract_from_json_ld(page_html: str) -> dict[str, str]:
                 if raw_price is not None:
                     out["price"] = f"{raw_price} ₽"
 
+            aggregate = node.get("aggregateRating")
+            if isinstance(aggregate, dict):
+                value = aggregate.get("ratingValue")
+                count = aggregate.get("ratingCount") or aggregate.get("reviewCount")
+                if value is not None and not out.get("rating"):
+                    out["rating"] = str(value)
+                if count is not None and not out.get("rating_count"):
+                    try:
+                        out["rating_count"] = str(int(float(count)))
+                    except (TypeError, ValueError):
+                        pass
+
         for value in node.values():
             if isinstance(value, (dict, list)):
                 walk(value)
@@ -124,6 +139,7 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
     if resp.status_code in (403, 429, 503):
         return ScrapedProduct(
             blocked=True,
+            resolved_url=str(resp.url),
             error=f"Антибот/ограничение доступа (HTTP {resp.status_code})",
         )
 
@@ -134,6 +150,7 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
     if any(marker in final_url or marker in lower_body for marker in CAPTCHA_MARKERS):
         return ScrapedProduct(
             blocked=True,
+            resolved_url=str(resp.url),  # редирект /cc/ -> карточка ЯМ всё равно известен
             error="Страница закрыта антибот-проверкой (капча)",
         )
 
@@ -165,6 +182,7 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
     if not title and not description:
         return ScrapedProduct(
             blocked=True,
+            resolved_url=str(resp.url),
             error="Не удалось извлечь данные товара из HTML",
         )
 
@@ -173,5 +191,8 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
         price=price,
         description=description[:600],
         photo_url=photo_url,
+        rating=ld.get("rating", ""),
+        reviews_count=int(ld.get("rating_count") or 0),
+        resolved_url=str(resp.url),
         blocked=False,
     )

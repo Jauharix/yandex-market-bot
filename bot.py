@@ -55,6 +55,7 @@ from monetization import (
     has_partner_marker,
     replace_affiliate_url,
 )
+from partner_link import resolve_partner_link
 from postcard import attach_partner_link, build_minimal_content
 from publishing import publish_post
 from scraper import scrape_product
@@ -161,6 +162,11 @@ def build_service_header(post: dict[str, Any]) -> str:
             line2 += f" | ✅ выгода {float(post['verified_discount_pct']):.0f}%"
     except (ValueError, TypeError):
         pass
+    original = str(post.get("original_url") or "").strip()
+    if original.startswith("http"):
+        # Только в служебной шапке админского предпросмотра, НЕ в тексте поста
+        safe_original = html.escape(original, quote=True)
+        line2 += f'\n🔗 <a href="{safe_original}">Открыть товар на ЯМ</a>'
     return f"{line1}\n{line2}"
 
 
@@ -539,7 +545,9 @@ def create_router(
             "<b>Как пользоваться:</b>\n"
             "Просто отправьте ссылку на товар Яндекс Маркета и (по желанию) короткую заметку в том же сообщении.\n"
             "Например:\n"
-            "<code>https://market.yandex.ru/product--.../123456 хороший бюджетный кронштейн для монитора</code>\n\n"
+            "<code>https://market.yandex.ru/product--.../123456 хороший бюджетный кронштейн для монитора</code>\n"
+            "Или просто готовую реферальную ссылку <code>market.yandex.ru/cc/...</code> "
+            "(лучше с коротким запросом-подсказкой через пробел — поможет достать рейтинг/фото).\n\n"
             "Команды:\n"
             "/queue — показать очередь отложенного постинга\n"
             "/history — последние 10 товаров в базе\n"
@@ -703,7 +711,11 @@ def create_router(
         await callback.answer()
         if callback.message:
             await callback.message.edit_reply_markup(reply_markup=None)
-            await proceed_after_dup_check(callback.message, state)
+            data = await state.get_data()
+            if data.get("partner_ready"):
+                await finalize_and_preview(callback.message, state)
+            else:
+                await proceed_after_dup_check(callback.message, state)
 
     @router.callback_query(PostFlow.confirm_duplicate, F.data == "dup:cancel")
     async def cb_dup_cancel(callback: CallbackQuery, state: FSMContext) -> None:
@@ -1072,6 +1084,57 @@ def create_router(
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(f"❌ Черновик #{post_id} отменён.")
 
+    # --- Входящее сообщение с готовой реферальной /cc/-ссылкой ---
+
+    async def handle_partner_link(
+        message: Message, state: FSMContext, partner_url: str, note: str
+    ) -> None:
+        wait_msg = await message.answer(
+            "🔗 Открываю вашу реферальную ссылку и читаю карточку Яндекс Маркета..."
+        )
+        product = await resolve_partner_link(partner_url, config, query_hint=note)
+        await wait_msg.delete()
+        if not product.ok:
+            await message.answer(
+                f"⚠️ Не удалось прочитать товар по ссылке: {html.escape(product.reason)}\n"
+                "Попробуйте позже или пришлите обычную ссылку на карточку ЯМ.",
+                parse_mode="HTML",
+            )
+            await notify_admin(
+                message.bot,
+                config,
+                f"⚠️ /cc/-ссылка: не удалось получить данные товара ({html.escape(product.reason)})",
+                alert=True,
+            )
+            return
+
+        await state.clear()
+        await state.update_data(**product.as_fsm_data(note, config), partner_ready=True)
+        dups = db.find_duplicates(product.normalized_key)
+        if dups:
+            last = dups[0]
+            when = format_local_dt(
+                last.get("published_at") or last.get("scheduled_at") or last.get("created_at"),
+                config.timezone,
+            )
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="✅ Всё равно продолжить", callback_data="dup:continue"),
+                        InlineKeyboardButton(text="❌ Отмена", callback_data="dup:cancel"),
+                    ]
+                ]
+            )
+            await state.set_state(PostFlow.confirm_duplicate)
+            await message.answer(
+                f"⚠️ <b>Этот товар уже есть в базе</b> (пост #{last['id']}, статус: <code>{last['status']}</code>, {when}).\n"
+                "Создать новый пост по этому товару?",
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            return
+        await finalize_and_preview(message, state)
+
     # --- Входящее сообщение со ссылкой от админа ---
 
     @router.message(F.text)
@@ -1081,6 +1144,11 @@ def create_router(
             await message.answer(
                 "Отправьте ссылку на товар Яндекс Маркета (можно вместе с короткой заметкой в том же сообщении)."
             )
+            return
+
+        # Готовая реферальная /cc/-ссылка: данные тянем из карточки, но в пост ставим саму ссылку
+        if has_partner_marker(url):
+            await handle_partner_link(message, state, url, note)
             return
 
         normalized_key = normalize_market_url(url)
