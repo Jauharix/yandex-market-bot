@@ -1,5 +1,10 @@
 """Клиенты LLM (OpenAI-совместимый API / локальная Ollama), форматирование поста,
-шаблонный фолбэк, когда ни один провайдер недоступен."""
+шаблонный фолбэк, когда ни один провайдер недоступен.
+
+Минимальный патч поверх уже установленного httpx: openai SDK НЕ используется.
+OpenAICompatClient: POST <LLM_BASE_URL>/chat/completions, Authorization: Bearer <LLM_API_KEY>,
+response_format={"type": "json_object"}, модель по умолчанию hy4-flash; разбор choices[0].message.content.
+"""
 
 from __future__ import annotations
 

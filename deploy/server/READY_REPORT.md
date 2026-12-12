@@ -3,7 +3,8 @@
 > ⚠️ **УСТАРЕЛО / закрыто в этой же ветке.** Описанный ниже «минимальный патч» реализован:
 > в `config.py`/`llm.py` появились `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
 > и `OpenAICompatClient` (`/chat/completions`), Ollama оставлена опциональным фолбэком,
-> правка `docker-compose.yml` не потребовалась, `.env.opencode.example` переписан под `LLM_*`.
+> правка `docker-compose.yml` сведена к удалению перекрывающей строки `environment.OLLAMA_URL`
+> (п. 5.3 аудита) — теперь `env_file: .env` авторитетен; `DB_PATH`/`extra_hosts`/`volumes` не менялись.
 > Актуальный статус, тесты и гейт — в корневом `~/projects/yandex-market-bot/READY_REPORT.md`.
 > Текст ниже сохранён как историческая справка по аудиту CLI/библиотек хоста.
 

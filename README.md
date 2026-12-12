@@ -89,6 +89,8 @@ docker compose logs -f
 - `LLM_PROVIDER=auto|openai_compat|ollama`. Любой OpenAI-совместимый API подключается ключами
   `LLM_BASE_URL` (без `/chat/completions`), `LLM_API_KEY`, `LLM_MODEL`; пример для OpenCode Go —
   `deploy/server/.env.opencode.example`. Ollama остаётся опциональным фолбэком (`LLM_ENABLE_FALLBACK`).
+  Реализация на уже установленном `httpx` (openai SDK не добавлялся), модель по умолчанию `hy4-flash`.
+  `docker-compose.yml` не перекрывает `OLLAMA_URL`/`LLM_*`: значения авторитетно приходят из `env_file: .env`.
 - Ретраи: `API_RETRY_ATTEMPTS`, `API_RETRY_BACKOFF_SECONDS` (LLM и API Яндекс Маркета),
   `QUEUE_RETRY_DELAYS_MINUTES` (очередь публикаций).
 - Алерты: `ALERTS_CHAT_ID` (дубль уведомлений), ежедневный дайджест в `DAILY_DIGEST_HOUR` по `TIMEZONE`,

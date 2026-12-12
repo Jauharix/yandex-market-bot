@@ -22,7 +22,8 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     cfg = load_config()
     assert cfg.llm_provider == "auto"
     assert cfg.openai_compat_configured is False
-    assert cfg.resolved_llm_model == cfg.ollama_model
+    assert cfg.llm_model == "hy4-flash"
+    assert cfg.resolved_llm_model == "hy4-flash"
     assert cfg.api_retry_attempts == 3
     assert cfg.queue_retry_delays_minutes == (5, 15, 60)
     assert cfg.daily_digest_hour == 21
@@ -74,8 +75,11 @@ def test_retry_tuple_parsing(monkeypatch) -> None:
     assert load_config().queue_retry_delays_minutes == (5, 15, 60)
 
 
-def test_resolved_llm_model_falls_back_to_ollama_model() -> None:
+def test_default_openai_model_is_hy4_flash() -> None:
+    from llm import OpenAICompatClient
     from tests.conftest import make_config
 
     cfg = make_config(llm_model="", ollama_model="qwen3:14b")
-    assert cfg.resolved_llm_model == "qwen3:14b"
+    assert cfg.resolved_llm_model == "hy4-flash"
+    assert OpenAICompatClient(cfg).model == "hy4-flash"
+    assert cfg.ollama_model == "qwen3:14b"  # Ollama остаётся независимым фолбэком

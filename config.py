@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 
+DEFAULT_OPENAI_MODEL = "hy4-flash"
+
+
 @dataclass(frozen=True)
 class Config:
     bot_token: str
@@ -51,7 +54,9 @@ class Config:
 
     @property
     def resolved_llm_model(self) -> str:
-        return self.llm_model or self.ollama_model
+        # Модель по умолчанию для OpenAI-совместимого API (OpenCode Go) — hy4-flash.
+        # OllamaClient использует отдельное поле ollama_model.
+        return self.llm_model or DEFAULT_OPENAI_MODEL
 
     @property
     def openai_compat_configured(self) -> bool:
@@ -133,7 +138,7 @@ def load_config() -> Config:
         llm_provider=provider,
         llm_base_url=_env("LLM_BASE_URL").rstrip("/"),
         llm_api_key=_env("LLM_API_KEY"),
-        llm_model=_env("LLM_MODEL"),
+        llm_model=_env("LLM_MODEL", DEFAULT_OPENAI_MODEL),
         llm_timeout=_env_float("LLM_TIMEOUT", ollama_timeout, 5.0),
         llm_temperature=_env_float("LLM_TEMPERATURE", 0.65, 0.0),
         llm_json_mode=_env_bool("LLM_JSON_MODE", True),

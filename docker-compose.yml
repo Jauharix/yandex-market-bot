@@ -1,7 +1,8 @@
 # Серверная адаптация (ветка deploy/server):
 # - SQLite-файл в ./data, поэтому shared-postgres / shared-redis / app_net не нужны;
 # - сервис работает через Telegram long polling, веб-портов и публикации портов нет;
-# - Ollama живёт на хосте, доступ через host-gateway;
+# - Ollama (опциональный фолбэк) живёт на хосте, доступ через host-gateway;
+#   значения OLLAMA_URL / LLM_* идут из env_file: .env БЕЗ перекрытий в environment:;
 # - процесс в контейнере под UID/GID 1000 = владелец ./data на хосте.
 services:
   yanmarket-bot:
@@ -11,7 +12,7 @@ services:
     env_file:
       - .env
     environment:
-      OLLAMA_URL: http://host.docker.internal:11434
+      # DB_PATH оставлен явным: совпадает со значением в .env и не перекрывает LLM_*/OLLAMA_*
       DB_PATH: /app/data/yanmarket.db
     extra_hosts:
       - "host.docker.internal:host-gateway"
