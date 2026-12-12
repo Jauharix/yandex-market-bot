@@ -1,0 +1,15 @@
+services:
+  yanmarket-bot:
+    build: .
+    container_name: yanmarket-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Внутри контейнера обращаемся к Ollama на хост-машине через host.docker.internal
+      OLLAMA_URL: http://host.docker.internal:11434
+      DB_PATH: /app/data/yanmarket.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data

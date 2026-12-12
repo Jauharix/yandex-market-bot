@@ -1,0 +1,100 @@
+# YanMarket Funnel MVP
+
+Локальный Python-сервис для автоматизации контент-воронки под реферальную программу **Яндекс Маркета**:
+- управление строго через личного админ-бота в Telegram (`ADMIN_TELEGRAM_ID`);
+- генерация партнёрской ссылки через `GET /v3/affiliate/partner/link/create` (или ручной фолбэк без API-токена);
+- генерация «человечного» поста (до 900 символов под фото) и JSON-сценария для короткого видео (15–25 сек) локальной LLM через **Ollama** (`qwen3:14b`);
+- учёт товаров, дублей и отложенной очереди в **SQLite** + **APScheduler**.
+
+## Структура проекта
+- `bot.py` — админ-бот (`aiogram 3.x`), FSM, предпросмотр, публикация, экспорт `.json`, планировщик очереди (`APScheduler`).
+- `yandex_affiliate.py` — клиент API Яндекс Маркета (`v3/affiliate/partner/link/create`), разбор ответа (`shortUrl`, `url`, `title`, `productPhoto`, `price`, `promise`, `potential_discount`, `stockAmount`) и нормализация ссылок.
+- `llm.py` — клиент локальной Ollama (`/api/chat`), «антиспам» системный промпт и жёсткий контроль длины поста (≤ 900 символов).
+- `scraper.py` — лёгкий фолбэк-парсер OpenGraph / JSON-LD (вызывается только если не задан `YANDEX_API_TOKEN` или API вернул ошибку).
+- `db.py` — `sqlite3` без ORM (товары, статусы, защита от дублей, очередь).
+- `config.py` — загрузка `.env`.
+
+---
+
+## Быстрый запуск за 5 минут
+
+### Шаг 1. Подготовьте Ollama
+Установите [Ollama](https://ollama.com) и скачайте модель:
+```bash
+ollama pull qwen3:14b
+```
+Убедитесь, что сервис Ollama запущен и отвечает на `http://localhost:11434`.
+
+### Шаг 2. Создайте бота и канал в Telegram
+1. Создайте бота через `@BotFather`, скопируйте `BOT_TOKEN`.
+2. Узнайте свой числовой ID через `@userinfobot` (`ADMIN_TELEGRAM_ID`).
+3. Добавьте бота в свой Telegram-канал как администратора с правом публикации сообщений и укажите `CHANNEL_ID` (`@username` или `-100...`).
+
+### Шаг 3. Настройте `.env`
+Скопируйте `.env.example` в `.env`:
+```bash
+cp .env.example .env
+```
+*(В Windows PowerShell: `Copy-Item .env.example .env`)*
+
+Заполните минимум 3 поля для старта в ручном фолбэк-режиме:
+- `BOT_TOKEN`
+- `ADMIN_TELEGRAM_ID`
+- `CHANNEL_ID`
+
+Когда получите доступ к API Дистрибуции Яндекса, добавьте:
+- `YANDEX_API_TOKEN` — OAuth-токен Яндекса
+- `YANDEX_PLACE_ID` (или `YANDEX_CLID`) — ID вашей площадки
+- опционально `YANDEX_VID`, `YANDEX_DEFAULT_ERID`, `YANDEX_IS_USE_DISCOUNT`
+
+---
+
+## Вариант A: Запуск через Python `venv` (Windows / Linux)
+
+Требуется **Python 3.11+**.
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python bot.py
+```
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python bot.py
+```
+
+---
+
+## Вариант B: Запуск через Docker Compose
+
+В `docker-compose.yml` уже прописаны `extra_hosts: ["host.docker.internal:host-gateway"]` и `OLLAMA_URL=http://host.docker.internal:11434`, чтобы контейнер видел локальную Ollama на хосте.
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+*(Если Ollama запущена на хосте и слушает только `127.0.0.1:11434`, задайте ей переменную окружения `OLLAMA_HOST=0.0.0.0:11434` перед запуском Docker.)*
+
+---
+
+## Как работать с ботом
+1. Отправьте боту ссылку на товар Яндекс Маркета и при желании короткую заметку, например:
+   `https://market.yandex.ru/product--.../123456 хороший бюджетный кронштейн для монитора`
+2. Если `YANDEX_API_TOKEN` задан:
+   - введите `erid` (или вставьте уже промаркированную ссылку, или нажмите «Без erid»);
+   - бот сам заберёт партнёрскую ссылку, название, цену, `promise`, остаток и `productPhoto` из API.
+3. Если токен ещё не задан:
+   - бот попробует аккуратно прочитать карточку (либо попросит название/заметку вручную) и запросит готовую партнёрскую ссылку из кабинета Дистрибуции.
+4. В предпросмотре сверху отображается служебная строка `Цена | Вознаграждение (promise) | Остаток`, ниже — пост с фото и кнопки:
+   - **Опубликовать сейчас** — сразу отправляет пост с картинкой в канал;
+   - **В отложенный постинг (очередь)** — ставит в следующий слот (шаг `QUEUE_INTERVAL_MINUTES`);
+   - **Перегенерировать текст** — новый вариант текста и сценария;
+   - **Экспортировать сценарий для видео (.json)** — отдаёт готовый JSON-файл для нарезки Shorts/Reels;
+   - **Фото / Отмена**.
