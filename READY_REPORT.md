@@ -136,3 +136,15 @@
 - Но площадки всё равно режут дата-центровый IP/отпечаток headless: `WB shows «Подозрительная активность» … wait 10-60 min` (`retry_after_s=600`, вдобавок `WB API 403`), `Ozon returned HTTP 403 via cdp_blocked … Cloudflare`. Итог по всем 3 тестовым запросам: `complete: False`, `sources_ok: ['yandex_market']`, 0 карточек.
 - Вывод: **бесплатный локальный Chromium блокер не снимает**. Нужен не-headless браузер с «человеческим» профилем и/или российский резидентный прокси; официальные кабинетные API для публичного поиска не подходят (п. 10.6). Временный процесс Chromium остановлен, порт 9222 свободен, прод-контейнер не поднимался.
 
+---
+
+## 11. Запуск по «ОК» администратора (выполнено)
+
+- Ключи в `.env` заполнены; `REQUIRE_PRICE_CHECK=false`, `WARMUP_MODE=true` (последний кодом не читается — отдельной логики прогрева в ветке нет, см. ниже).
+- `docker compose up -d` → контейнер `yanmarket-bot` создан и запущен; `docker compose ps`: `Up`, `COMMAND "python bot.py"`, портов нет; `docker inspect`: `running`, `restarts=0`.
+- Первые строки логов (секреты не выводились): APScheduler добавил `process_scheduled_queue` и `send_daily_digest`, `Scheduler started`, `Бот запущен. API Яндекс Маркета: ручной фолбэк | LLM: Ollama (hy4-flash) | ретраи API: 3 | дайджест: 21:00`, `aiogram.dispatcher: Start polling`, `Run polling for bot @YandexMarketPart_bot id=9184146021`. Сканирование логов на `Traceback|CRITICAL|Exception|[ERROR]` → **0 совпадений**.
+- SQLite `data/yanmarket.db` создан при старте, `pragma integrity_check = ok`, постов 0, публикаций в канал не было.
+- Текущие ограничения после старта: `YANDEX_API_TOKEN` задан, но `YANDEX_PLACE_ID`/`YANDEX_CLID` пусты → `is_configured=False`, партнёрские `/cc/`-ссылки автоматически не генерируются (ручной ввод); `LLM_BASE_URL`/`LLM_API_KEY` пусты и Ollama на хосте отсутствует → карточки по минималистичному шаблону; `check_monetization` по-прежнему блокирует «голые» ссылки; `WARMUP_MODE` в коде не реализован и ни на что не влияет.
+- **Gate status: «ОК» получено и запуск выполнен**, прод-контейнер работает. Дальнейшие публикации в канал — по отдельным действиям администратора.
+
+
