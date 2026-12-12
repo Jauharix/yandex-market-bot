@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY config.py db.py scraper.py yandex_affiliate.py llm.py bot.py ./
 
-RUN mkdir -p /app/data
+# UID/GID 1000 = пользователь deploy на хосте (владелец bind-монтируемого ./data)
+RUN mkdir -p /app/data && chown 1000:1000 /app/data
+
+USER 1000:1000
 
 CMD ["python", "bot.py"]
