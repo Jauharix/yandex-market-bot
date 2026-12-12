@@ -125,5 +125,14 @@
 Обязательные для старта: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`.
 Для `/cc/`-ссылок (иначе guard блокирует публикацию): `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID` (или `YANDEX_CLID`); `YANDEX_DEFAULT_ERID` при необходимости.
 Для LLM-генерации (не обязательно — карточки по шаблону): `LLM_BASE_URL`, `LLM_API_KEY`; `LLM_MODEL` уже `hy4-flash`, `LLM_PROVIDER=auto`. Опционально `DEFAULT_PROMO_CODE`, если есть промокод.
-**Для сравнения цен конкурентов (снимает Б-5)**: Chrome CDP sidecar (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`, порт 9222) или российский резидентный прокси (`OZON_PROXY`/`HTTPS_PROXY`). Opt-in кабинетные ключи `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` и `YANDEX_MARKET_API_KEY` дают только свои карточки/цены и в `auto` публичный поиск не включают (проверено: `WB_API_MODE=official` без ключей → `auth_missing`).
+**Б-5 до сих пор не снят**: headless Chrome CDP с хоста блокер не убрал (п. 10.7). Реально нужен не-headless браузер с «человеческим» профилем и/или российский резидентный прокси (`OZON_PROXY`/`HTTPS_PROXY`).
 Уже заданы и менять не нужно: `MARKETPLACE_SOURCES`, `MIN_REAL_DISCOUNT_PCT`, `MIN_RATING`, `MIN_REVIEWS`, `REQUIRE_PRICE_CHECK`, `POST_STYLE`, `PRICE_CHECK_TIMEOUT`, `COMPARE_PER_SOURCE_LIMIT`, `DB_PATH`, `TIMEZONE`.
+
+### 10.7 Проверка бесплатного варианта с локальным Chromium (проведено, закрыто)
+
+- Поднимался временный headless `~/.hermes/tools/chromium-1254/chrome-linux64/chrome` (Chrome for Testing 158.0.8127.88) с `--remote-debugging-port=9222`. Chrome 158 игнорирует `--remote-debugging-address=172.17.0.1` и биндится **только на `127.0.0.1:9222`** (проверено `ss -ltnp`), т.е. не на `0.0.0.0`.
+- Из-за loopback-биндинга `docker compose run` в bridge-сети не видит CDP через `host.docker.internal` (= `172.17.0.1`); кроме того Chrome отдаёт `500 Host header is specified and is not an IP address or localhost` на `Host: host.docker.internal`. Проверка делалась через `--network=host` с `CHROME_CDP_HOST=127.0.0.1`, плюс монтирование хостового `/lib/x86_64-linux-gnu/libatomic.so.1` (в `python:3.12-slim` нет `libatomic.so.1`, из-за чего падал Playwright driver). Никаких новых образов не собиралось.
+- CDP после этого **доступен**: `cdp_endpoint_status() = {reachable: True, version: Chrome/158.0.8127.88, page_targets: 1}`.
+- Но площадки всё равно режут дата-центровый IP/отпечаток headless: `WB shows «Подозрительная активность» … wait 10-60 min` (`retry_after_s=600`, вдобавок `WB API 403`), `Ozon returned HTTP 403 via cdp_blocked … Cloudflare`. Итог по всем 3 тестовым запросам: `complete: False`, `sources_ok: ['yandex_market']`, 0 карточек.
+- Вывод: **бесплатный локальный Chromium блокер не снимает**. Нужен не-headless браузер с «человеческим» профилем и/или российский резидентный прокси; официальные кабинетные API для публичного поиска не подходят (п. 10.6). Временный процесс Chromium остановлен, порт 9222 свободен, прод-контейнер не поднимался.
+
