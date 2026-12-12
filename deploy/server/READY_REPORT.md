@@ -1,5 +1,12 @@
 # READY_REPORT — патч-конфиг OpenCode Go (yandex-market-bot, `deploy/server`)
 
+> ⚠️ **УСТАРЕЛО / закрыто в этой же ветке.** Описанный ниже «минимальный патч» реализован:
+> в `config.py`/`llm.py` появились `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`
+> и `OpenAICompatClient` (`/chat/completions`), Ollama оставлена опциональным фолбэком,
+> правка `docker-compose.yml` не потребовалась, `.env.opencode.example` переписан под `LLM_*`.
+> Актуальный статус, тесты и гейт — в корневом `~/projects/yandex-market-bot/READY_REPORT.md`.
+> Текст ниже сохранён как историческая справка по аудиту CLI/библиотек хоста.
+
 Дата: 2026-12-12 (MSK). Задача: проверить CLI/библиотеки на хосте для `yandex-market-bot` и `steamspread`
 и подготовить замену локальной Ollama (~10 ГБ) на OpenAI-совместимый API OpenCode Go, чтобы не грузить CPU сервера.
 
