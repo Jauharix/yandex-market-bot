@@ -18,3 +18,21 @@ vendor/
 *.db-shm
 *.sqlite
 *.sqlite3
+
+# === Обязательные исключения для приватных репозиториев (админ) ===
+.env
+.env.*
+!.env.example
+!.env.prod.example
+!.env.*.example
+storage/
+browser_profile/
+*cookies*.json
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.venv/
+venv/
+node_modules/
+pycache/
