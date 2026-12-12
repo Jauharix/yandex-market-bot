@@ -84,6 +84,24 @@ docker compose logs -f
 
 ---
 
+## Режимы LLM и защита комиссии (ветка `deploy/server`)
+
+- `LLM_PROVIDER=auto|openai_compat|ollama`. Любой OpenAI-совместимый API подключается ключами
+  `LLM_BASE_URL` (без `/chat/completions`), `LLM_API_KEY`, `LLM_MODEL`; пример для OpenCode Go —
+  `deploy/server/.env.opencode.example`. Ollama остаётся опциональным фолбэком (`LLM_ENABLE_FALLBACK`).
+- Ретраи: `API_RETRY_ATTEMPTS`, `API_RETRY_BACKOFF_SECONDS` (LLM и API Яндекс Маркета),
+  `QUEUE_RETRY_DELAYS_MINUTES` (очередь публикаций).
+- Алерты: `ALERTS_CHAT_ID` (дубль уведомлений), ежедневный дайджест в `DAILY_DIGEST_HOUR` по `TIMEZONE`,
+  команда `/digest`.
+- Если все LLM-провайдеры недоступны, черновик собирается по одному из 4 шаблонов с ценой/скидкой
+  (≤900 символов, обязательная маркировка рекламы и ссылка).
+- **Публикация в канал блокируется**, если партнёрская ссылка не сгенерирована, не содержит маркера
+  (`erid`/`clid`/`utm`/`ref` или короткий `/cc/`), не ведёт на Яндекс Маркет либо отсутствует в тексте поста.
+  Статус `blocked_no_affiliate`, админу уходит алерт с причиной и кнопкой «Ввести партнёрскую ссылку».
+- Тесты: `docker compose run --rm --no-deps --entrypoint pytest yanmarket-bot -q`.
+
+---
+
 ## Как работать с ботом
 1. Отправьте боту ссылку на товар Яндекс Маркета и при желании короткую заметку, например:
    `https://market.yandex.ru/product--.../123456 хороший бюджетный кронштейн для монитора`

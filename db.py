@@ -30,12 +30,44 @@ ALLOWED_POST_FIELDS = frozenset(
         "scheduled_at",
         "published_at",
         "channel_message_id",
+        "retry_count",
+        "next_attempt_at",
+        "blocked_reason",
     }
+)
+
+# Миграция уже существующей БД: добавляем только недостающие столбцы,
+# никогда не пересоздаём и не удаляем файл/данные
+_MIGRATION_COLUMNS = (
+    ("user_note", "TEXT DEFAULT ''"),
+    ("title", "TEXT DEFAULT ''"),
+    ("price", "TEXT DEFAULT ''"),
+    ("promise", "TEXT DEFAULT ''"),
+    ("potential_discount", "TEXT DEFAULT ''"),
+    ("stock_amount", "TEXT DEFAULT ''"),
+    ("description", "TEXT DEFAULT ''"),
+    ("photo_ref", "TEXT DEFAULT ''"),
+    ("affiliate_url", "TEXT DEFAULT ''"),
+    ("affiliate_full_url", "TEXT DEFAULT ''"),
+    ("erid", "TEXT DEFAULT ''"),
+    ("post_text", "TEXT DEFAULT ''"),
+    ("video_script_json", "TEXT DEFAULT ''"),
+    ("status", "TEXT NOT NULL DEFAULT 'draft'"),
+    ("scheduled_at", "TEXT"),
+    ("published_at", "TEXT"),
+    ("channel_message_id", "INTEGER"),
+    ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("next_attempt_at", "TEXT"),
+    ("blocked_reason", "TEXT DEFAULT ''"),
 )
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def utc_after_minutes(minutes: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds")
 
 
 class Database:
@@ -79,17 +111,21 @@ class Database:
                     scheduled_at TEXT,
                     published_at TEXT,
                     channel_message_id INTEGER,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
+                    blocked_reason TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_posts_norm_key ON posts(normalized_key)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_at)"
-            )
+            # Миграция уже существующей БД (без удаления/пересоздания файла)
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(posts)")}
+            for name, ddl in _MIGRATION_COLUMNS:
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE posts ADD COLUMN {name} {ddl}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_norm_key ON posts(normalized_key)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_at)")
             conn.commit()
 
     def find_duplicates(self, normalized_key: str) -> list[dict[str, Any]]:
@@ -174,15 +210,18 @@ class Database:
         return slot.astimezone(timezone.utc).isoformat(timespec="seconds")
 
     def get_due_queued_posts(self, now_utc_iso: str | None = None) -> list[dict[str, Any]]:
+        """Посты со сроком публикации и не в ожидании ретрая (next_attempt_at)."""
         cutoff = now_utc_iso or utc_now_iso()
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM posts
-                WHERE status = 'queued' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+                WHERE status = 'queued'
+                  AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                 ORDER BY scheduled_at ASC, id ASC
                 """,
-                (cutoff,),
+                (cutoff, cutoff),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -190,7 +229,8 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, title, price, scheduled_at, affiliate_url
+                SELECT id, title, price, scheduled_at, affiliate_url,
+                       retry_count, next_attempt_at, blocked_reason
                 FROM posts
                 WHERE status = 'queued'
                 ORDER BY scheduled_at ASC, id ASC
@@ -202,7 +242,8 @@ class Database:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, title, price, status, created_at, published_at, scheduled_at
+                SELECT id, title, price, status, created_at, published_at, scheduled_at,
+                       affiliate_url, retry_count, next_attempt_at, blocked_reason
                 FROM posts
                 ORDER BY id DESC
                 LIMIT ?
@@ -210,3 +251,38 @@ class Database:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_digest_stats(self, since_utc_iso: str) -> dict[str, Any]:
+        """Сводка для ежедневного дайджеста (Y3)."""
+        from monetization import has_partner_marker
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT status, affiliate_url, original_url FROM posts
+                WHERE created_at >= ? OR updated_at >= ?
+                """,
+                (since_utc_iso, since_utc_iso),
+            ).fetchall()
+        records = [dict(r) for r in rows]
+        return {
+            "total": len(records),
+            "published": sum(1 for r in records if r["status"] == "published"),
+            "with_affiliate": sum(
+                1
+                for r in records
+                if r["affiliate_url"]
+                and r["affiliate_url"] != r["original_url"]
+                and has_partner_marker(r["affiliate_url"])
+            ),
+            "blocked_no_affiliate": sum(
+                1 for r in records if r["status"] == "blocked_no_affiliate"
+            ),
+            "queued": sum(1 for r in records if r["status"] == "queued"),
+            "failed": sum(1 for r in records if r["status"] == "failed"),
+            "affiliate_urls": [
+                r["affiliate_url"]
+                for r in records
+                if r["status"] == "published" and r["affiliate_url"]
+            ],
+        }

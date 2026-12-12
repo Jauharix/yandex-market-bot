@@ -14,9 +14,20 @@ class Config:
     admin_telegram_id: int
     channel_id: str
 
+    # Локальная Ollama (опциональный фолбэк)
     ollama_url: str
     ollama_model: str
     ollama_timeout: float
+
+    # Любой OpenAI-совместимый API (OpenCode Go и др.)
+    llm_provider: str
+    llm_base_url: str
+    llm_api_key: str
+    llm_model: str
+    llm_timeout: float
+    llm_temperature: float
+    llm_json_mode: bool
+    llm_enable_fallback: bool
 
     yandex_api_token: str
     yandex_api_url: str
@@ -30,12 +41,59 @@ class Config:
     ad_label_no_erid: str
 
     queue_interval_minutes: int
+    queue_retry_delays_minutes: tuple[int, ...]
+    api_retry_attempts: int
+    api_retry_backoff: float
+    alerts_chat_id: str
+    daily_digest_hour: int
     timezone: str
     db_path: str
+
+    @property
+    def resolved_llm_model(self) -> str:
+        return self.llm_model or self.ollama_model
+
+    @property
+    def openai_compat_configured(self) -> bool:
+        return bool(self.llm_base_url and self.llm_api_key and self.resolved_llm_model)
 
 
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def _env_int(name: str, default: int, minimum: int | None = None) -> int:
+    try:
+        value = int(_env(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, value) if minimum is not None else value
+
+
+def _env_float(name: str, default: float, minimum: float | None = None) -> float:
+    try:
+        value = float(_env(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, value) if minimum is not None else value
+
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = _env(name, "true" if default else "false").lower()
+    return raw in ("true", "1", "yes", "on", "y")
+
+
+def _env_int_tuple(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    raw = _env(name, ",".join(str(v) for v in default))
+    parsed: list[int] = []
+    for chunk in raw.split(","):
+        try:
+            val = int(chunk.strip())
+            if val > 0:
+                parsed.append(val)
+        except ValueError:
+            continue
+    return tuple(parsed) or default
 
 
 def load_config() -> Config:
@@ -58,17 +116,12 @@ def load_config() -> Config:
     if not channel_id:
         raise ValueError("Не задан CHANNEL_ID в .env (например, @my_channel или -100...)")
 
-    raw_timeout = _env("OLLAMA_TIMEOUT", "180")
-    try:
-        ollama_timeout = max(15.0, float(raw_timeout))
-    except ValueError:
-        ollama_timeout = 180.0
+    ollama_timeout = _env_float("OLLAMA_TIMEOUT", 180.0, 15.0)
+    queue_interval_minutes = _env_int("QUEUE_INTERVAL_MINUTES", 180, 1)
 
-    raw_interval = _env("QUEUE_INTERVAL_MINUTES", "180")
-    try:
-        queue_interval_minutes = max(1, int(raw_interval))
-    except ValueError:
-        queue_interval_minutes = 180
+    provider = _env("LLM_PROVIDER", "auto").lower()
+    if provider not in ("auto", "openai_compat", "ollama"):
+        raise ValueError("LLM_PROVIDER должен быть одним из: auto, openai_compat, ollama")
 
     return Config(
         bot_token=bot_token,
@@ -77,6 +130,14 @@ def load_config() -> Config:
         ollama_url=_env("OLLAMA_URL", "http://localhost:11434").rstrip("/"),
         ollama_model=_env("OLLAMA_MODEL", "qwen3:14b"),
         ollama_timeout=ollama_timeout,
+        llm_provider=provider,
+        llm_base_url=_env("LLM_BASE_URL").rstrip("/"),
+        llm_api_key=_env("LLM_API_KEY"),
+        llm_model=_env("LLM_MODEL"),
+        llm_timeout=_env_float("LLM_TIMEOUT", ollama_timeout, 5.0),
+        llm_temperature=_env_float("LLM_TEMPERATURE", 0.65, 0.0),
+        llm_json_mode=_env_bool("LLM_JSON_MODE", True),
+        llm_enable_fallback=_env_bool("LLM_ENABLE_FALLBACK", True),
         yandex_api_token=_env("YANDEX_API_TOKEN"),
         yandex_api_url=_env(
             "YANDEX_API_URL",
@@ -96,6 +157,11 @@ def load_config() -> Config:
             "Реклама. ООО «Яндекс Маркет», ИНН 9704254424.",
         ),
         queue_interval_minutes=queue_interval_minutes,
+        queue_retry_delays_minutes=_env_int_tuple("QUEUE_RETRY_DELAYS_MINUTES", (5, 15, 60)),
+        api_retry_attempts=_env_int("API_RETRY_ATTEMPTS", 3, 1),
+        api_retry_backoff=_env_float("API_RETRY_BACKOFF_SECONDS", 1.0, 0.0),
+        alerts_chat_id=_env("ALERTS_CHAT_ID"),
+        daily_digest_hour=_env_int("DAILY_DIGEST_HOUR", 21, 0),
         timezone=_env("TIMEZONE", "Europe/Moscow"),
         db_path=_env("DB_PATH", "data/yanmarket.db"),
     )

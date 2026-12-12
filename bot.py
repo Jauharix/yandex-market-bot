@@ -27,10 +27,27 @@ from aiogram.types import (
     TelegramObject,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 
+from alerts import notify_admin
 from config import Config, load_config
-from db import Database, utc_now_iso
-from llm import LLMError, OllamaClient, strip_html_tags
+from db import Database, utc_after_minutes, utc_now_iso
+from digest import build_digest_text, send_daily_digest
+from llm import (
+    LLMClient,
+    build_ad_label,
+    build_llm_client,
+    generate_or_template,
+    strip_html_tags,
+)
+from monetization import (
+    BLOCKED_STATUS,
+    block_unmonetized,
+    check_monetization,
+    has_partner_marker,
+    replace_affiliate_url,
+)
+from publishing import publish_post
 from scraper import scrape_product
 from yandex_affiliate import (
     AffiliateAPIError,
@@ -57,6 +74,7 @@ class PostFlow(StatesGroup):
     wait_manual_erid = State()
     wait_photo = State()
     wait_replace_photo = State()
+    wait_fix_link = State()
 
 
 class AdminOnlyMiddleware(BaseMiddleware):
@@ -123,6 +141,12 @@ def build_service_header(post: dict[str, Any]) -> str:
     erid = post.get("erid") or "нет"
     char_count = len(strip_html_tags(post.get("post_text") or ""))
     line2 = f"🏷 erid: <code>{html.escape(str(erid))}</code> | Длина поста: {char_count}/900 симв."
+    try:
+        script = json.loads(post.get("video_script_json") or "{}")
+        if isinstance(script, dict) and script.get("source") == "template":
+            line2 += " | ⚙️ шаблон (LLM недоступна)"
+    except (ValueError, TypeError):
+        pass
     return f"{line1}\n{line2}"
 
 
@@ -237,7 +261,7 @@ def create_router(
     config: Config,
     db: Database,
     affiliate: YandexAffiliateClient,
-    ollama: OllamaClient,
+    llm: LLMClient,
 ) -> Router:
     router = Router()
 
@@ -246,7 +270,7 @@ def create_router(
         await state.clear()
 
         status_msg = await message.answer(
-            f"🧠 Генерирую пост и видео-сценарий через Ollama ({config.ollama_model})..."
+            f"🧠 Генерирую пост и видео-сценарий ({html.escape(llm.provider_label)})..."
         )
 
         product_info = {
@@ -255,23 +279,24 @@ def create_router(
             "user_note": data.get("user_note", ""),
             "description": data.get("description", ""),
             "stock_amount": data.get("stock_amount", ""),
+            "potential_discount": data.get("potential_discount", ""),
+            "promise": data.get("promise", ""),
         }
         affiliate_url = data.get("affiliate_url") or data.get("original_url", "")
         erid = data.get("erid", "")
 
-        try:
-            generated = await ollama.generate_content(
-                product_info=product_info,
-                affiliate_url=affiliate_url,
-                erid=erid,
+        # Шаблонный фолбэк (Y1): воронка не роняет черновик при недоступности всех LLM
+        generated, template_used = await generate_or_template(
+            llm, config, product_info, affiliate_url, erid
+        )
+        if template_used:
+            await notify_admin(
+                message.bot,
+                config,
+                "⚙️ Все LLM-провайдеры недоступны — текст собран по шаблону. "
+                "Проверьте LLM_BASE_URL / LLM_API_KEY или локальную Ollama.",
+                alert=True,
             )
-        except LLMError as exc:
-            await status_msg.edit_text(
-                f"❌ Ошибка генерации в Ollama:\n<code>{html.escape(str(exc))}</code>\n\n"
-                "Проверьте, что Ollama запущена и модель скачана.",
-                parse_mode="HTML",
-            )
-            return
 
         post_id = db.create_post(
             {
@@ -298,6 +323,11 @@ def create_router(
         await status_msg.delete()
         if post:
             await send_admin_preview(message.bot, config.admin_telegram_id, post)
+            await notify_admin(
+                message.bot,
+                config,
+                f"📝 Создан черновик #{post_id}" + (" (шаблонный текст)" if template_used else ""),
+            )
 
     async def proceed_after_dup_check(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
@@ -371,6 +401,13 @@ def create_router(
             res = await affiliate.create_link(original_url, erid=erid)
             await wait_msg.delete()
         except AffiliateAPIError as exc:
+            await notify_admin(
+                message.bot,
+                config,
+                "❌ Ошибка API Яндекс Маркета при генерации партнёрской ссылки: "
+                f"<code>{html.escape(str(exc))}</code>. Переключаюсь на ручной фолбэк.",
+                alert=True,
+            )
             await wait_msg.edit_text(
                 f"⚠️ Не удалось получить ссылку через API Яндекс Маркета:\n<code>{html.escape(str(exc))}</code>\n\n"
                 "Переключаюсь на ручной фолбэк: пробую прочитать страницу или запросить данные вручную.",
@@ -427,7 +464,8 @@ def create_router(
         await message.answer(
             "🔗 Вставьте <b>готовую партнёрскую ссылку</b> из кабинета Дистрибуции Яндекса "
             "(если в ней уже есть <code>?erid=...</code>, я извлеку его автоматически).\n"
-            "Или отправьте <code>-</code>, чтобы временно использовать исходную ссылку без партнёрки.",
+            "Или отправьте <code>-</code> для черновика без партнёрки: такой пост "
+            "<b>не будет опубликован</b> (защита комиссии) и потребует готовую ссылку.",
             parse_mode="HTML",
         )
 
@@ -461,7 +499,8 @@ def create_router(
         await message.answer(
             "👋 <b>Бот контент-воронки Яндекс Маркета готов к работе.</b>\n\n"
             f"Режим партнёрки: {api_mode}\n"
-            f"Модель Ollama: <code>{html.escape(config.ollama_model)}</code>\n"
+            f"LLM: <code>{html.escape(llm.provider_label)}</code> | модель: "
+            f"<code>{html.escape(config.resolved_llm_model)}</code>\n"
             f"Канал: <code>{html.escape(config.channel_id)}</code>\n\n"
             "<b>Как пользоваться:</b>\n"
             "Просто отправьте ссылку на товар Яндекс Маркета и (по желанию) короткую заметку в том же сообщении.\n"
@@ -470,6 +509,7 @@ def create_router(
             "Команды:\n"
             "/queue — показать очередь отложенного постинга\n"
             "/history — последние 10 товаров в базе\n"
+            "/digest — сводка по постам и партнёрским ссылкам\n"
             "/cancel — сбросить текущий ввод",
             parse_mode="HTML",
         )
@@ -489,7 +529,11 @@ def create_router(
         for item in items:
             dt_str = format_local_dt(item.get("scheduled_at"), config.timezone)
             title = html.escape((item.get("title") or "Без названия")[:55])
-            lines.append(f"• #{item['id']} — {dt_str} — {title}")
+            suffix = ""
+            retry = int(item.get("retry_count") or 0)
+            if retry:
+                suffix = f" | ретрай {retry}, следующая попытка {format_local_dt(item.get('next_attempt_at'), config.timezone)}"
+            lines.append(f"• #{item['id']} — {dt_str} — {title}{suffix}")
         await message.answer("\n".join(lines), parse_mode="HTML")
 
     @router.message(Command("history"))
@@ -502,8 +546,16 @@ def create_router(
         for item in items:
             title = html.escape((item.get("title") or "Без названия")[:45])
             price = html.escape(item.get("price") or "—")
-            lines.append(f"• #{item['id']} [{item['status']}] {title} ({price})")
+            status = html.escape(str(item.get("status") or ""))
+            suffix = ""
+            if item.get("status") == BLOCKED_STATUS and item.get("blocked_reason"):
+                suffix = f" — {html.escape(str(item['blocked_reason'])[:90])}"
+            lines.append(f"• #{item['id']} [{status}] {title} ({price}){suffix}")
         await message.answer("\n".join(lines), parse_mode="HTML")
+
+    @router.message(Command("digest"))
+    async def cmd_digest(message: Message) -> None:
+        await message.answer(build_digest_text(db, config), parse_mode="HTML")
 
     @router.callback_query(PostFlow.confirm_duplicate, F.data == "dup:continue")
     async def cb_dup_continue(callback: CallbackQuery, state: FSMContext) -> None:
@@ -668,29 +720,87 @@ def create_router(
             return
 
         await callback.answer("Публикую в канал...")
-        try:
-            sent = await send_post_content(
-                bot=callback.bot,
-                chat_id=config.channel_id,
-                text=post["post_text"],
-                photo_ref=post.get("photo_ref") or "",
-            )
-        except Exception as exc:
+        fix_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 Ввести партнёрскую ссылку", callback_data=f"link:{post_id}")]
+            ]
+        )
+        # Жёсткая защита комиссии (Y2): без партнёрского маркера в канал не уходит ничего
+        result = await publish_post(
+            callback.bot, db, config, post, send_post_content, reply_markup=fix_kb
+        )
+        if result == "published":
+            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.message.answer(f"✅ Пост #{post_id} опубликован в канал!")
+        elif result == BLOCKED_STATUS:
+            await callback.message.edit_reply_markup(reply_markup=fix_kb)
+            await callback.answer("⛔ Публикация заблокирована: нет партнёрской ссылки", show_alert=True)
+        else:
             await callback.message.answer(
-                f"❌ Ошибка публикации в канал <code>{html.escape(config.channel_id)}</code>:\n"
-                f"<code>{html.escape(str(exc))}</code>",
-                parse_mode="HTML",
+                f"❌ Пост #{post_id} не опубликован (отказ канала). Алерт отправлен админу."
+            )
+
+    @router.callback_query(F.data.startswith("link:"))
+    async def cb_fix_link(callback: CallbackQuery, state: FSMContext) -> None:
+        post_id = int(callback.data.split(":", 1)[1])
+        post = db.get_post(post_id)
+        if not post:
+            await callback.answer("Пост не найден в БД", show_alert=True)
+            return
+        await callback.answer()
+        await state.set_state(PostFlow.wait_fix_link)
+        await state.update_data(fix_post_id=post_id)
+        await callback.message.answer(
+            f"🔗 Пришлите готовую партнёрскую ссылку для поста #{post_id} "
+            "(с <code>erid</code>/<code>clid</code>/<code>utm</code> или короткую <code>/cc/</code>).",
+            parse_mode="HTML",
+        )
+
+    @router.message(PostFlow.wait_fix_link)
+    async def msg_fix_link(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        post_id = int(data.get("fix_post_id") or 0)
+        post = db.get_post(post_id)
+        if not post:
+            await state.clear()
+            await message.answer("Пост не найден в БД.")
+            return
+
+        match = URL_REGEX.search(message.text or "")
+        if not match:
+            await message.answer("Не вижу ссылки. Вставьте URL, начинающийся с http/https.")
+            return
+        new_url = match.group(0).rstrip(".,);!")
+        if new_url.rstrip("/") == str(post.get("original_url") or "").rstrip("/") or not has_partner_marker(new_url):
+            await message.answer(
+                "⛔ Это «голая» ссылка или ссылка без партнёрского маркера — публикация всё равно "
+                "будет заблокирована. Пришлите готовую партнёрскую ссылку из кабинета Дистрибуции."
             )
             return
 
+        old_url = str(post.get("affiliate_url") or post.get("original_url") or "")
+        erid = extract_erid_from_url(new_url) or str(post.get("erid") or "") or config.yandex_default_erid
+        new_text = replace_affiliate_url(str(post.get("post_text") or ""), old_url, new_url)
+        old_label = build_ad_label(str(post.get("erid") or ""), config.ad_label_template, config.ad_label_no_erid)
+        new_label = build_ad_label(erid, config.ad_label_template, config.ad_label_no_erid)
+        if old_label != new_label:
+            new_text = new_text.replace(html.escape(old_label), html.escape(new_label))
+
         db.update_post(
             post_id,
-            status="published",
-            published_at=utc_now_iso(),
-            channel_message_id=sent.message_id,
+            affiliate_url=new_url,
+            affiliate_full_url=new_url,
+            erid=erid,
+            post_text=new_text,
+            status="draft",
+            blocked_reason="",
+            retry_count=0,
+            next_attempt_at=None,
         )
-        await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer(f"✅ Пост #{post_id} опубликован в канал!")
+        await state.clear()
+        updated = db.get_post(post_id)
+        if updated:
+            await send_admin_preview(message.bot, config.admin_telegram_id, updated)
 
     @router.callback_query(F.data.startswith("queue:"))
     async def cb_queue_post(callback: CallbackQuery) -> None:
@@ -725,24 +835,31 @@ def create_router(
 
         await callback.answer("Перегенерирую...")
         wait_msg = await callback.message.answer(
-            f"🔄 Перегенерирую текст и сценарий для #{post_id} через {config.ollama_model}..."
+            f"🔄 Перегенерирую текст и сценарий для #{post_id} ({html.escape(llm.provider_label)})..."
         )
-        try:
-            generated = await ollama.generate_content(
-                product_info={
-                    "title": post.get("title", ""),
-                    "price": post.get("price", ""),
-                    "user_note": post.get("user_note", ""),
-                    "description": post.get("description", ""),
-                    "stock_amount": post.get("stock_amount", ""),
-                },
-                affiliate_url=post.get("affiliate_url") or post.get("original_url", ""),
-                erid=post.get("erid", ""),
-                regenerate=True,
+        generated, template_used = await generate_or_template(
+            llm,
+            config,
+            {
+                "title": post.get("title", ""),
+                "price": post.get("price", ""),
+                "user_note": post.get("user_note", ""),
+                "description": post.get("description", ""),
+                "stock_amount": post.get("stock_amount", ""),
+                "potential_discount": post.get("potential_discount", ""),
+                "promise": post.get("promise", ""),
+            },
+            post.get("affiliate_url") or post.get("original_url", ""),
+            post.get("erid", ""),
+            regenerate=True,
+        )
+        if template_used:
+            await notify_admin(
+                callback.bot,
+                config,
+                f"⚙️ Перегенерация #{post_id}: LLM недоступна, использован шаблон.",
+                alert=True,
             )
-        except LLMError as exc:
-            await wait_msg.edit_text(f"❌ Ошибка Ollama: {html.escape(str(exc))}")
-            return
 
         db.update_post(
             post_id,
@@ -858,11 +975,23 @@ def create_router(
     return router
 
 
-async def process_scheduled_queue(bot: Bot, db: Database, config: Config) -> None:
-    """Фоновая задача APScheduler: публикует созревшие посты из очереди."""
+async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, notify: Any = None) -> None:
+    """Фоновая задача APScheduler: публикует созревшие посты из очереди.
+
+    Y2: жёсткая проверка партнёрской ссылки до отправки в канал.
+    Y3: ретраи 5/15/60 мин вместо вечного 'failed' + единые алерты админу.
+    """
+    send = notify or notify_admin
+    delays = config.queue_retry_delays_minutes or (5, 15, 60)
     due_posts = db.get_due_queued_posts(utc_now_iso())
     for post in due_posts:
         post_id = int(post["id"])
+
+        ok, reason = check_monetization(post, config.ad_label_template, config.ad_label_no_erid)
+        if not ok:
+            await block_unmonetized(bot, db, config, post, reason, notify=send)
+            continue
+
         try:
             sent = await send_post_content(
                 bot=bot,
@@ -870,26 +999,44 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config) -> Non
                 text=post["post_text"],
                 photo_ref=post.get("photo_ref") or "",
             )
-            db.update_post(
-                post_id,
-                status="published",
-                published_at=utc_now_iso(),
-                channel_message_id=sent.message_id,
-            )
-            await bot.send_message(
-                chat_id=config.admin_telegram_id,
-                text=f"🕒✅ Отложенный пост #{post_id} опубликован в канал!",
-            )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — ошибка канала уходит в ретрай/алерт
             logger.exception("Ошибка публикации отложенного поста #%s", post_id)
-            db.update_post(post_id, status="failed")
-            try:
-                await bot.send_message(
-                    chat_id=config.admin_telegram_id,
-                    text=f"❌ Не удалось опубликовать отложенный пост #{post_id}: {exc}",
+            retry_count = int(post.get("retry_count") or 0)
+            if retry_count < len(delays):
+                delay = delays[retry_count]
+                db.update_post(
+                    post_id,
+                    status="queued",
+                    retry_count=retry_count + 1,
+                    next_attempt_at=utc_after_minutes(delay),
+                    blocked_reason=f"ошибка канала: {exc}",
                 )
-            except Exception:
-                pass
+                await send(
+                    bot,
+                    config,
+                    f"⚠️ Пост #{post_id}: ошибка публикации, ретрай {retry_count + 1}/{len(delays)} "
+                    f"через {delay} мин. Причина: <code>{html.escape(str(exc))}</code>",
+                    alert=True,
+                )
+            else:
+                db.update_post(post_id, status="failed", blocked_reason=f"исчерпаны ретраи: {exc}")
+                await send(
+                    bot,
+                    config,
+                    f"❌ Пост #{post_id} не опубликован после {retry_count} ретраев, статус failed.",
+                    alert=True,
+                )
+            continue
+
+        db.update_post(
+            post_id,
+            status="published",
+            published_at=utc_now_iso(),
+            channel_message_id=getattr(sent, "message_id", None),
+            blocked_reason="",
+            next_attempt_at=None,
+        )
+        await send(bot, config, f"🕒✅ Отложенный пост #{post_id} опубликован в канал!")
 
 
 async def main() -> None:
@@ -898,7 +1045,7 @@ async def main() -> None:
     db.init_db()
 
     affiliate = YandexAffiliateClient(config)
-    ollama = OllamaClient(config)
+    llm = build_llm_client(config)
 
     bot = Bot(token=config.bot_token)
     dp = Dispatcher(storage=MemoryStorage())
@@ -907,7 +1054,7 @@ async def main() -> None:
     dp.message.middleware(admin_guard)
     dp.callback_query.middleware(admin_guard)
 
-    dp.include_router(create_router(config, db, affiliate, ollama))
+    dp.include_router(create_router(config, db, affiliate, llm))
 
     scheduler = AsyncIOScheduler(timezone=config.timezone)
     scheduler.add_job(
@@ -918,13 +1065,22 @@ async def main() -> None:
         id="publish_queue_job",
         replace_existing=True,
     )
+    scheduler.add_job(
+        send_daily_digest,
+        trigger=CronTrigger(hour=config.daily_digest_hour, minute=0, timezone=config.timezone),
+        args=[bot, db, config],
+        id="daily_digest_job",
+        replace_existing=True,
+    )
     scheduler.start()
 
     logger.info(
-        "Бот запущен. API Яндекс Маркета: %s | Ollama: %s (%s)",
+        "Бот запущен. API Яндекс Маркета: %s | LLM: %s (%s) | ретраи API: %s | дайджест: %02d:00",
         "включён" if affiliate.is_configured else "ручной фолбэк",
-        config.ollama_url,
-        config.ollama_model,
+        llm.provider_label,
+        config.resolved_llm_model,
+        config.api_retry_attempts,
+        config.daily_digest_hour,
     )
     try:
         await dp.start_polling(bot)

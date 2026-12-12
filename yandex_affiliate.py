@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
 from config import Config
+from monetization import has_partner_marker
 
 
 class AffiliateAPIError(Exception):
@@ -50,21 +52,35 @@ def extract_erid_from_url(url: str) -> str:
     return ""
 
 
+# Трекинг/партнёрские параметры не должны менять ключ дедупликации товара
+TRACKING_QUERY_KEYS = frozenset(
+    {
+        "erid", "clid", "utm_source", "utm_medium", "utm_campaign", "utm_content",
+        "utm_term", "ref", "referrer", "spm", "lr", "noreask", "cpa", "hid",
+        "subid", "partner", "partner_id", "vid", "place_id", "yandexuid",
+    }
+)
+
+
 def normalize_market_url(url: str) -> str:
-    """Нормализует ссылку Яндекс Маркета для защиты от дублей в SQLite."""
+    """Нормализует ссылку Яндекс Маркета для защиты от дублей в SQLite.
+
+    Убирает трекинг-параметры, фрагмент, регистр хоста и завершающий слэш,
+    чтобы один и тот же товар с разными erid/clid/utm не создавал новые посты.
+    """
     raw = url.strip()
     if not raw:
         return ""
 
     parsed = urlparse(raw)
-    path = parsed.path or ""
-    qs = parse_qs(parsed.query)
+    path = (parsed.path or "").rstrip("/")
+    qs = {k: v for k, v in parse_qs(parsed.query).items() if k.lower() not in TRACKING_QUERY_KEYS}
 
     # 1. Явный SKU / modelid в query-параметрах
     for key in ("sku", "modelid", "offerid"):
         vals = qs.get(key)
         if vals and vals[0].strip():
-            return f"ym:{key}:{vals[0].strip()}"
+            return f"ym:{key}:{vals[0].strip().lower()}"
 
     # 2. Числовой ID карточки товара в пути (/product--slug/123456 или /card/slug/123456)
     m_product = re.search(r"/(?:product--[^/]+|card/[^/]+|offer)/(\d+)", path)
@@ -73,8 +89,7 @@ def normalize_market_url(url: str) -> str:
 
     # 3. Короткие ссылки (ya.cc/..., market.yandex.ru/cc/...) или прочие URL
     clean_host = parsed.netloc.lower()
-    clean_path = path.rstrip("/")
-    return f"{clean_host}{clean_path}"
+    return f"{clean_host}{path}"
 
 
 def _format_currency_code(code: str) -> str:
@@ -229,7 +244,11 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
 class YandexAffiliateClient:
     """Асинхронный клиент GET v3/affiliate/partner/link/create."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self,
+        config: Config,
+        client_factory: Callable[..., httpx.AsyncClient] | None = None,
+    ) -> None:
         self.api_url = config.yandex_api_url
         self.token = config.yandex_api_token
         self.place_id = config.yandex_place_id
@@ -237,11 +256,47 @@ class YandexAffiliateClient:
         self.vid = config.yandex_vid
         self.default_erid = config.yandex_default_erid
         self.is_use_discount = config.yandex_is_use_discount
+        self.retries = config.api_retry_attempts
+        self.backoff = config.api_retry_backoff
+        self.client_factory = client_factory or httpx.AsyncClient
 
     @property
     def is_configured(self) -> bool:
         """API готов к работе, если заданы OAuth-токен и place_id или clid."""
         return bool(self.token and (self.place_id or self.clid))
+
+    async def _get_payload(self, params: dict[str, str], headers: dict[str, str]) -> dict[str, Any]:
+        """GET с ретраями на сетевых ошибках, 429 и 5xx (ретраи API, Y3)."""
+        last_error = "нет ответа API"
+        for attempt in range(max(1, self.retries)):
+            try:
+                async with self.client_factory(timeout=20.0, follow_redirects=True) as client:
+                    resp = await client.get(self.api_url, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                last_error = f"Сетевая ошибка при запросе к API Яндекс Маркета: {exc}"
+                if attempt + 1 < self.retries:
+                    await asyncio.sleep(self.backoff * (attempt + 1))
+                    continue
+                raise AffiliateAPIError(last_error) from exc
+
+            if resp.status_code == 429 or resp.status_code >= 500:
+                last_error = f"API Яндекс Маркета вернул HTTP {resp.status_code}"
+                if attempt + 1 < self.retries:
+                    await asyncio.sleep(self.backoff * (attempt + 1))
+                    continue
+                raise AffiliateAPIError(f"{last_error} после {self.retries} попыток")
+
+            if resp.status_code >= 400:
+                snippet = resp.text.strip()[:400]
+                raise AffiliateAPIError(f"API Яндекс Маркета вернул HTTP {resp.status_code}: {snippet}")
+
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise AffiliateAPIError(
+                    f"Не удалось разобрать JSON-ответ API Яндекс Маркета: {resp.text[:300]}"
+                ) from exc
+        raise AffiliateAPIError(last_error)
 
     async def create_link(self, url: str, erid: str = "") -> AffiliateResult:
         """Генерирует партнёрскую ссылку и забирает метаданные товара через API."""
@@ -275,23 +330,12 @@ class YandexAffiliateClient:
             "Accept": "application/json",
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(self.api_url, params=params, headers=headers)
-        except httpx.HTTPError as exc:
-            raise AffiliateAPIError(f"Сетевая ошибка при запросе к API Яндекс Маркета: {exc}") from exc
+        payload = await self._get_payload(params, headers)
+        result = parse_link_response(payload, fallback_erid=effective_erid)
 
-        if resp.status_code >= 400:
-            snippet = resp.text.strip()[:400]
-            raise AffiliateAPIError(
-                f"API Яндекс Маркета вернул HTTP {resp.status_code}: {snippet}"
-            )
-
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise AffiliateAPIError(
-                f"Не удалось разобрать JSON-ответ API Яндекс Маркета: {resp.text[:300]}"
-            ) from exc
-
-        return parse_link_response(payload, fallback_erid=effective_erid)
+        # Жёсткая защита комиссии уже на этапе генерации ссылки
+        if not result.best_url:
+            raise AffiliateAPIError("API Яндекс Маркета не вернул партнёрскую ссылку")
+        if not has_partner_marker(result.best_url) and not result.erid:
+            raise AffiliateAPIError("API вернул ссылку без партнёрского маркера (0% комиссии)")
+        return result

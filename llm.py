@@ -1,12 +1,14 @@
-"""Клиент локальной Ollama API и форматирование поста/сценария под лимиты Telegram."""
+"""Клиенты LLM (OpenAI-совместимый API / локальная Ollama), форматирование поста,
+шаблонный фолбэк, когда ни один провайдер недоступен."""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -51,7 +53,7 @@ SYSTEM_PROMPT = """Ты — опытный, немного скептичный 
 
 
 class LLMError(Exception):
-    """Ошибка генерации контента через Ollama."""
+    """Ошибка генерации контента через LLM-провайдера."""
 
 
 @dataclass
@@ -101,9 +103,9 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
             if isinstance(parsed, dict):
                 return parsed
         except json.JSONDecodeError as exc:
-            raise LLMError(f"Ollama вернула невалидный JSON: {exc}") from exc
+            raise LLMError(f"Модель вернула невалидный JSON: {exc}") from exc
 
-    raise LLMError("Ollama не вернула JSON-объект в ответе")
+    raise LLMError("Модель не вернула JSON-объект в ответе")
 
 
 def build_ad_label(erid: str, ad_label_template: str, ad_label_no_erid: str) -> str:
@@ -259,15 +261,164 @@ def _normalize_video_script(raw_script: Any, fallback_title: str = "") -> dict[s
     }
 
 
-class OllamaClient:
-    """Асинхронный клиент локального Ollama /api/chat."""
+def build_user_prompt(product_info: dict[str, str], regenerate: bool = False) -> str:
+    title = (product_info.get("title") or "").strip()
+    price = (product_info.get("price") or "").strip()
+    note = (product_info.get("user_note") or "").strip()
+    description = (product_info.get("description") or "").strip()
+    stock = (product_info.get("stock_amount") or "").strip()
 
-    def __init__(self, config: Config) -> None:
-        self.base_url = config.ollama_url
-        self.model = config.ollama_model
-        self.timeout = config.ollama_timeout
+    lines = [
+        "Сделай честный обзорный пост для Telegram и сценарий короткого ролика (15–25 сек) по данным ниже.",
+        f"Название товара: {title or 'Не указано (ориентируйся на заметку автора)'}",
+        f"Цена: {price or 'Не указана'}",
+    ]
+    if stock:
+        lines.append(f"Остаток: {stock}")
+    if note:
+        lines.append(f"Личная заметка автора (главный контекст): {note}")
+    if description:
+        lines.append(f"Описание из карточки: {description[:600]}")
+    if regenerate:
+        lines.append("Это перегенерация: сформулируй заход и плюсы свежими словами, сохраняя факты.")
+    return "\n".join(lines)
+
+
+def build_generated_content(
+    parsed: dict[str, Any],
+    product_info: dict[str, str],
+    affiliate_url: str,
+    erid: str,
+    ad_label_template: str,
+    ad_label_no_erid: str,
+) -> GeneratedContent:
+    raw_post = parsed.get("telegram_post")
+    if not isinstance(raw_post, dict):
+        raw_post = parsed
+    title = (product_info.get("title") or "").strip()
+    post_text = format_telegram_post(
+        post_data=raw_post,
+        affiliate_url=affiliate_url,
+        erid=erid,
+        ad_label_template=ad_label_template,
+        ad_label_no_erid=ad_label_no_erid,
+        title=title,
+        price=(product_info.get("price") or "").strip(),
+        max_visible_chars=900,
+    )
+    return GeneratedContent(
+        post_text=post_text,
+        video_script=_normalize_video_script(parsed.get("video_script"), fallback_title=title),
+        raw_json=parsed,
+    )
+
+
+async def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    client_factory: Callable[..., httpx.AsyncClient],
+    timeout: float,
+    retries: int,
+    backoff: float,
+    label: str,
+    drop_key: str = "",
+    drop_marker: str = "",
+) -> dict[str, Any]:
+    """POST с ретраями на сетевых ошибках/429/5xx. Ниогда не печатает заголовки (API-ключ)."""
+    body_payload = dict(payload)
+    dropped = False
+    last_error = "нет ответа"
+
+    for attempt in range(max(1, retries)):
+        try:
+            async with client_factory(timeout=timeout) as client:
+                resp = await client.post(url, json=body_payload, headers=headers)
+        except httpx.HTTPError as exc:
+            last_error = f"сетевая ошибка: {exc}"
+            if attempt + 1 < retries:
+                await asyncio.sleep(backoff * (attempt + 1))
+                continue
+            raise LLMError(f"{label}: {last_error}") from exc
+
+        # Некоторые провайдеры не принимают think / response_format — убираем и повторяем сразу
+        if (
+            resp.status_code == 400
+            and drop_key
+            and not dropped
+            and drop_key in body_payload
+            and drop_marker.lower() in resp.text.lower()
+        ):
+            dropped = True
+            body_payload = {k: v for k, v in body_payload.items() if k != drop_key}
+            continue
+
+        if resp.status_code == 429 or resp.status_code >= 500:
+            last_error = f"HTTP {resp.status_code}"
+            if attempt + 1 < retries:
+                await asyncio.sleep(backoff * (attempt + 1))
+                continue
+            raise LLMError(f"{label}: {last_error} после {retries} попыток")
+
+        if resp.status_code >= 400:
+            raise LLMError(f"{label}: HTTP {resp.status_code}: {resp.text[:400]}")
+
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise LLMError(f"{label}: некорректный JSON-ответ") from exc
+        if not isinstance(body, dict):
+            raise LLMError(f"{label}: ожидался JSON-объект в ответе")
+        return body
+
+    raise LLMError(f"{label}: {last_error}")
+
+
+def _openai_message_content(body: dict[str, Any]) -> str:
+    choices = body.get("choices") or []
+    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = message.get("content") if message else ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or ""))
+            elif item:
+                parts.append(str(item))
+        content = "".join(parts)
+    if not content:
+        content = first.get("text") or ""
+    return str(content or "")
+
+
+class OpenAICompatClient:
+    """Клиент любого OpenAI-совместимого /chat/completions (OpenCode Go и др.)."""
+
+    label = "OpenAI-совместимый API"
+
+    def __init__(
+        self,
+        config: Config,
+        client_factory: Callable[..., httpx.AsyncClient] | None = None,
+    ) -> None:
+        self.base_url = config.llm_base_url.rstrip("/")
+        self.model = config.resolved_llm_model
+        self.api_key = config.llm_api_key
+        self.timeout = config.llm_timeout
+        self.temperature = config.llm_temperature
+        self.regenerate_temperature = min(1.0, config.llm_temperature + 0.15)
+        self.json_mode = config.llm_json_mode
+        self.retries = config.api_retry_attempts
+        self.backoff = config.api_retry_backoff
         self.ad_label_template = config.ad_label_template
         self.ad_label_no_erid = config.ad_label_no_erid
+        self.client_factory = client_factory or httpx.AsyncClient
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.base_url and self.api_key and self.model)
 
     async def generate_content(
         self,
@@ -276,29 +427,81 @@ class OllamaClient:
         erid: str,
         regenerate: bool = False,
     ) -> GeneratedContent:
-        title = (product_info.get("title") or "").strip()
-        price = (product_info.get("price") or "").strip()
-        note = (product_info.get("user_note") or "").strip()
-        description = (product_info.get("description") or "").strip()
-        stock = (product_info.get("stock_amount") or "").strip()
-
-        user_prompt_lines = [
-            "Сделай честный обзорный пост для Telegram и сценарий короткого ролика (15–25 сек) по данным ниже.",
-            f"Название товара: {title or 'Не указано (ориентируйся на заметку автора)'}",
-            f"Цена: {price or 'Не указана'}",
-        ]
-        if stock:
-            user_prompt_lines.append(f"Остаток: {stock}")
-        if note:
-            user_prompt_lines.append(f"Личная заметка автора (главный контекст): {note}")
-        if description:
-            user_prompt_lines.append(f"Описание из карточки: {description[:600]}")
-        if regenerate:
-            user_prompt_lines.append(
-                "Это перегенерация: сформулируй заход и плюсы свежими словами, сохраняя факты."
+        if not self.is_configured:
+            raise LLMError(
+                "OpenAI-совместимый API не настроен (нужны LLM_BASE_URL, LLM_API_KEY, LLM_MODEL)"
             )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "temperature": self.regenerate_temperature if regenerate else self.temperature,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_prompt(product_info, regenerate)},
+            ],
+        }
+        if self.json_mode:
+            payload["response_format"] = {"type": "json_object"}
 
-        user_prompt = "\n".join(user_prompt_lines)
+        # Ключ передаётся только в заголовке и никогда не попадает в тексты ошибок/логи
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = await _post_json(
+            f"{self.base_url}/chat/completions",
+            payload,
+            headers,
+            client_factory=self.client_factory,
+            timeout=self.timeout,
+            retries=self.retries,
+            backoff=self.backoff,
+            label=self.label,
+            drop_key="response_format",
+            drop_marker="response_format",
+        )
+        content_str = _openai_message_content(body)
+        if not content_str.strip():
+            raise LLMError(f"{self.label} вернул пустой ответ")
+        parsed = _extract_json_object(content_str)
+        return build_generated_content(
+            parsed, product_info, affiliate_url, erid,
+            self.ad_label_template, self.ad_label_no_erid,
+        )
+
+
+class OllamaClient:
+    """Асинхронный клиент локальной Ollama /api/chat (опциональный фолбэк)."""
+
+    label = "Ollama"
+
+    def __init__(
+        self,
+        config: Config,
+        client_factory: Callable[..., httpx.AsyncClient] | None = None,
+    ) -> None:
+        self.base_url = config.ollama_url.rstrip("/")
+        self.model = config.ollama_model
+        self.timeout = config.ollama_timeout
+        self.retries = config.api_retry_attempts
+        self.backoff = config.api_retry_backoff
+        self.ad_label_template = config.ad_label_template
+        self.ad_label_no_erid = config.ad_label_no_erid
+        self.client_factory = client_factory or httpx.AsyncClient
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.base_url and self.model)
+
+    async def generate_content(
+        self,
+        product_info: dict[str, str],
+        affiliate_url: str,
+        erid: str,
+        regenerate: bool = False,
+    ) -> GeneratedContent:
+        if not self.is_configured:
+            raise LLMError("Ollama не настроена (нужны OLLAMA_URL и OLLAMA_MODEL)")
         payload: dict[str, Any] = {
             "model": self.model,
             "stream": False,
@@ -306,59 +509,246 @@ class OllamaClient:
             "think": False,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": build_user_prompt(product_info, regenerate)},
             ],
-            "options": {
-                "temperature": 0.8 if regenerate else 0.65,
-            },
+            "options": {"temperature": 0.8 if regenerate else 0.65},
         }
-
-        url = f"{self.base_url}/api/chat"
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 400 and "think" in resp.text.lower():
-                    payload.pop("think", None)
-                    resp = await client.post(url, json=payload)
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Не удалось подключиться к Ollama ({self.base_url}): {exc}") from exc
-
-        if resp.status_code >= 400:
-            raise LLMError(f"Ollama вернула HTTP {resp.status_code}: {resp.text[:400]}")
-
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise LLMError(f"Некорректный JSON-ответ от Ollama: {exc}") from exc
-
+        body = await _post_json(
+            f"{self.base_url}/api/chat",
+            payload,
+            {},
+            client_factory=self.client_factory,
+            timeout=self.timeout,
+            retries=self.retries,
+            backoff=self.backoff,
+            label=self.label,
+            drop_key="think",
+            drop_marker="think",
+        )
         content_str = ""
         if isinstance(body.get("message"), dict):
             content_str = str(body["message"].get("content") or "")
         elif body.get("response"):
             content_str = str(body.get("response") or "")
-
         if not content_str.strip():
             raise LLMError("Ollama вернула пустой ответ")
-
         parsed = _extract_json_object(content_str)
-        raw_post = parsed.get("telegram_post")
-        if not isinstance(raw_post, dict):
-            raw_post = parsed
+        return build_generated_content(
+            parsed, product_info, affiliate_url, erid,
+            self.ad_label_template, self.ad_label_no_erid,
+        )
 
-        post_text = format_telegram_post(
-            post_data=raw_post,
+
+class LLMClient:
+    """Фасад: основной провайдер + опциональный фолбэк на второй провайдер."""
+
+    def __init__(
+        self,
+        config: Config,
+        openai_client: OpenAICompatClient | None = None,
+        ollama_client: OllamaClient | None = None,
+    ) -> None:
+        self.config = config
+        self.openai = openai_client or OpenAICompatClient(config)
+        self.ollama = ollama_client or OllamaClient(config)
+        if config.llm_provider == "ollama":
+            order = [self.ollama, self.openai]
+        elif config.llm_provider == "openai_compat" or config.openai_compat_configured:
+            order = [self.openai, self.ollama]
+        else:
+            order = [self.ollama, self.openai]
+        if not config.llm_enable_fallback:
+            order = order[:1]
+        self.chain = [client for client in order if client.is_configured]
+
+    @property
+    def provider_label(self) -> str:
+        if not self.chain:
+            return "нет LLM-провайдера (шаблоны)"
+        primary = self.chain[0].label
+        if len(self.chain) > 1:
+            return f"{primary} → {self.chain[1].label}"
+        return primary
+
+    @property
+    def active_provider(self) -> str:
+        return self.chain[0].label if self.chain else "template"
+
+    async def generate_content(
+        self,
+        product_info: dict[str, str],
+        affiliate_url: str,
+        erid: str,
+        regenerate: bool = False,
+    ) -> GeneratedContent:
+        errors: list[str] = []
+        for client in self.chain:
+            try:
+                return await client.generate_content(
+                    product_info=product_info,
+                    affiliate_url=affiliate_url,
+                    erid=erid,
+                    regenerate=regenerate,
+                )
+            except LLMError as exc:
+                errors.append(f"{client.label}: {exc}")
+        if not errors:
+            errors.append("ни один провайдер не настроен")
+        raise LLMError("Все LLM-провайдеры недоступны: " + " | ".join(errors))
+
+
+def build_llm_client(config: Config) -> LLMClient:
+    return LLMClient(config)
+
+
+# --- Шаблонный фолбэк: пост без единого LLM-провайдера (Y1) ---
+
+_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "problem": "Вещь на вид простая, но закрывает конкретную бытовую задачу без лишних наворотов.",
+        "pros": ["Понятное назначение без переплаты за бренд", "Быстро разобраться, что к чему", "Можно сравнить цену перед покупкой"],
+        "con": "Комплект базовый, чудес за эти деньги ждать не стоит.",
+        "who_for": "Тем, кому нужна рабочая вещь, а не витрина с лишними функциями.",
+        "cta": "Посмотреть карточку и цену",
+    },
+    {
+        "problem": "Искал недорогой вариант, чтобы не переплачивать за лишние функции.",
+        "pros": ["Цена против аналогов выглядит адекватно", "Характеристики без маркетингового тумана", "Есть смысл дождаться скидки и сравнить"],
+        "con": "По отзывам и комплектации стоит проверить мелочи заранее.",
+        "who_for": "Практичным покупателям, которые считают деньги и читают карточку.",
+        "cta": "Проверить актуальную цену",
+    },
+    {
+        "problem": "Полка/стол/сумка быстро зарастают мелочами — нужен порядок без большого бюджета.",
+        "pros": ["Компактное решение под повседневную задачу", "Не требует настройки и привыкания", "Легко заменить, если не подойдёт"],
+        "con": "Универсальность имеет обратную сторону: это не профессиональный инструмент.",
+        "who_for": "Тем, кому важна понятная польза здесь и сейчас.",
+        "cta": "Глянуть цену и наличие",
+    },
+    {
+        "problem": "Присматривал вариант после скидки: переплачивать в обычные дни не хочется.",
+        "pros": ["Выгода видна сразу в карточке", "Можно сверить цену с другими предложениями", "Нет скрытых доплат за «премиальность»"],
+        "con": "Скидка может закончиться, а остаток — быстро разобрать.",
+        "who_for": "Тем, кто умеет ждать адекватную цену и не покупает импульсивно.",
+        "cta": "Посмотреть, что по цене сейчас",
+    },
+)
+
+
+def choose_template(product_info: dict[str, str], regenerate: bool = False) -> dict[str, Any]:
+    text = " ".join(
+        str(product_info.get(key) or "")
+        for key in ("title", "user_note", "description", "potential_discount")
+    ).lower()
+    if any(word in text for word in ("скидк", "распродаж", "дешевле", "выгод")):
+        index = 3
+    elif any(word in text for word in ("наушник", "колонк", "звук", "аудио")):
+        index = 2
+    elif any(word in text for word in ("креплени", "держател", "кронштейн", "органайзер", "полк")):
+        index = 2
+    elif any(word in text for word in ("цена", "бюджет", "недорог")):
+        index = 1
+    else:
+        index = 0
+    if regenerate:
+        index = (index + 1) % len(_TEMPLATES)
+    return dict(_TEMPLATES[index])
+
+
+def build_template_post(
+    product_info: dict[str, str],
+    affiliate_url: str,
+    erid: str,
+    ad_label_template: str,
+    ad_label_no_erid: str,
+    regenerate: bool = False,
+    max_visible_chars: int = 900,
+) -> str:
+    """Продающая карточка с ценой/скидкой, обязательной ссылкой и маркировкой, ≤900 симв."""
+    post_data = choose_template(product_info, regenerate)
+    price = str(product_info.get("price") or "").strip()
+    discount = str(product_info.get("potential_discount") or "").strip()
+    promise = str(product_info.get("promise") or "").strip()
+    stock = str(product_info.get("stock_amount") or "").strip()
+    note = str(product_info.get("user_note") or "").strip()
+
+    pros = list(post_data["pros"])
+    if price:
+        pros[0] = f"Цена в карточке: {price}"
+    if discount:
+        pros[1] = f"Скидка/выгода: {discount}"
+    elif promise:
+        pros[1] = f"Вознаграждение по партнёрке: {promise}"
+    if stock:
+        pros[2] = f"Остаток: {stock}"
+    if note:
+        post_data["problem"] = f"{post_data['problem']} Заметка автора: {note[:110]}"
+    post_data["pros"] = pros
+
+    return format_telegram_post(
+        post_data=post_data,
+        affiliate_url=affiliate_url,
+        erid=erid,
+        ad_label_template=ad_label_template,
+        ad_label_no_erid=ad_label_no_erid,
+        title=str(product_info.get("title") or "").strip(),
+        price=price,
+        max_visible_chars=max_visible_chars,
+    )
+
+
+def build_template_content(
+    product_info: dict[str, str],
+    affiliate_url: str,
+    erid: str,
+    ad_label_template: str,
+    ad_label_no_erid: str,
+    regenerate: bool = False,
+) -> GeneratedContent:
+    """Черновик + минимальный видео-сценарий из 3 сцен, когда LLM недоступна."""
+    title = str(product_info.get("title") or "").strip()
+    price = str(product_info.get("price") or "").strip()
+    post_text = build_template_post(
+        product_info, affiliate_url, erid,
+        ad_label_template, ad_label_no_erid, regenerate,
+    )
+    video_script = {
+        "source": "template",
+        "duration_sec": 20,
+        "hook_0_2s": f"Стоит ли брать {title or 'эту находку с Маркета'}?",
+        "on_screen_points": [
+            {"time": "02-07s", "screen_text": title[:40] or "Что за товар", "voiceover": "Коротко о находке"},
+            {"time": "07-13s", "screen_text": f"Цена {price}" if price else "Цена и наличие", "voiceover": "Смотрим цену и наличие"},
+            {"time": "13-19s", "screen_text": "Честный нюанс", "voiceover": "Кому подойдёт, а кому нет"},
+        ],
+        "cta_plate": "Ссылка и разбор в Telegram-канале в шапке",
+        "voiceover_cta": "Полный разбор и ссылка уже в нашем Telegram-канале в шапке.",
+    }
+    return GeneratedContent(
+        post_text=post_text,
+        video_script=video_script,
+        raw_json={"source": "template", "telegram_post": choose_template(product_info, regenerate)},
+    )
+
+
+async def generate_or_template(
+    client: LLMClient,
+    config: Config,
+    product_info: dict[str, str],
+    affiliate_url: str,
+    erid: str,
+    regenerate: bool = False,
+) -> tuple[GeneratedContent, bool]:
+    """Возвращает (контент, использован_ли_шаблон). Никогда не роняет воронку."""
+    try:
+        return await client.generate_content(
+            product_info=product_info,
             affiliate_url=affiliate_url,
             erid=erid,
-            ad_label_template=self.ad_label_template,
-            ad_label_no_erid=self.ad_label_no_erid,
-            title=title,
-            price=price,
-            max_visible_chars=900,
-        )
-        video_script = _normalize_video_script(parsed.get("video_script"), fallback_title=title)
-
-        return GeneratedContent(
-            post_text=post_text,
-            video_script=video_script,
-            raw_json=parsed,
-        )
+            regenerate=regenerate,
+        ), False
+    except LLMError:
+        return build_template_content(
+            product_info, affiliate_url, erid,
+            config.ad_label_template, config.ad_label_no_erid, regenerate,
+        ), True
