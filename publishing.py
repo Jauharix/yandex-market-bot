@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable
 
 from config import Config
 from db import utc_now_iso
+from market_research import PRICE_CHECK_BLOCKED, evaluate_price_gate
 from monetization import BLOCKED_STATUS, block_unmonetized, check_monetization
 
 logger = logging.getLogger("yanmarket_bot.publishing")
@@ -24,7 +25,8 @@ async def publish_post(
     notify: Any = None,
     reply_markup: Any = None,
 ) -> str:
-    """Возвращает 'published' | 'blocked' | 'failed'. В канал уходит только монетизированный пост."""
+    """Возвращает 'published' | 'blocked_no_affiliate' | 'blocked_no_price_check' | 'failed'.
+    В канал уходит только монетизированный пост с подтверждённой выгодой цены."""
     from alerts import notify_admin
 
     send = notify or notify_admin
@@ -33,6 +35,14 @@ async def publish_post(
     if not ok:
         await block_unmonetized(bot, db, config, post, reason, notify=send, reply_markup=reply_markup)
         return BLOCKED_STATUS
+
+    price_ok, price_reason = evaluate_price_gate(post, config)
+    if not price_ok:
+        await block_unmonetized(
+            bot, db, config, post, price_reason,
+            notify=send, reply_markup=reply_markup, status=PRICE_CHECK_BLOCKED,
+        )
+        return PRICE_CHECK_BLOCKED
 
     try:
         sent = await sender(

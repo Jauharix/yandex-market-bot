@@ -29,6 +29,10 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     assert cfg.daily_digest_hour == 21
     assert cfg.llm_enable_fallback is True
     assert cfg.llm_json_mode is True
+    assert cfg.marketplace_sources == "wildberries,ozon,yandex_market,compare"
+    assert cfg.min_real_discount_pct == 15.0
+    assert cfg.require_price_check is True
+    assert cfg.post_style == "minimal"
 
 
 def test_load_config_openai_compat_keys(monkeypatch) -> None:

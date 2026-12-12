@@ -52,6 +52,17 @@ class Config:
     timezone: str
     db_path: str
 
+    # Реальный поиск выгодных товаров (ru-marketplace-mcp, in-process через httpx)
+    marketplace_sources: str
+    min_real_discount_pct: float
+    min_rating: float
+    min_reviews: int
+    require_price_check: bool
+    compare_per_source_limit: int
+    price_check_timeout: float
+    post_style: str
+    default_promo_code: str
+
     @property
     def resolved_llm_model(self) -> str:
         # Модель по умолчанию для OpenAI-совместимого API (OpenCode Go) — hy4-flash.
@@ -169,4 +180,15 @@ def load_config() -> Config:
         daily_digest_hour=_env_int("DAILY_DIGEST_HOUR", 21, 0),
         timezone=_env("TIMEZONE", "Europe/Moscow"),
         db_path=_env("DB_PATH", "data/yanmarket.db"),
+        marketplace_sources=_env(
+            "MARKETPLACE_SOURCES", "wildberries,ozon,yandex_market,compare"
+        ),
+        min_real_discount_pct=_env_float("MIN_REAL_DISCOUNT_PCT", 15.0, 0.0),
+        min_rating=_env_float("MIN_RATING", 4.0, 0.0),
+        min_reviews=_env_int("MIN_REVIEWS", 10, 0),
+        require_price_check=_env_bool("REQUIRE_PRICE_CHECK", True),
+        compare_per_source_limit=_env_int("COMPARE_PER_SOURCE_LIMIT", 5, 1),
+        price_check_timeout=_env_float("PRICE_CHECK_TIMEOUT", 60.0, 5.0),
+        post_style=_env("POST_STYLE", "minimal").lower(),
+        default_promo_code=_env("DEFAULT_PROMO_CODE"),
     )

@@ -224,8 +224,8 @@ async def test_generate_or_template_when_no_provider() -> None:
         "TESTERID",
     )
     assert used_template is True
-    assert content.raw_json["source"] == "template"
-    assert content.video_script["source"] == "template"
+    assert content.raw_json["source"] == "minimal"
+    assert content.video_script["source"] == "minimal"
     assert len(content.video_script["on_screen_points"]) == 3
     assert len(strip_html_tags(content.post_text)) <= 900
     assert ESCAPED_PARTNER_URL in content.post_text
@@ -251,7 +251,11 @@ def test_templates_vary_and_include_price_discount() -> None:
     assert choose_template({"title": "скидка распродажа"})["problem"] != choose_template({"title": "кронштейн для монитора"})["problem"]
     content = build_template_content(base, PARTNER_URL, "", cfg.ad_label_template, cfg.ad_label_no_erid)
     assert content.video_script["duration_sec"] == 20
-    assert content.raw_json["source"] == "template"
+    assert content.raw_json["source"] == "minimal"  # минималистичная карточка по умолчанию
+    classic = build_template_content(
+        base, PARTNER_URL, "", cfg.ad_label_template, cfg.ad_label_no_erid, style="classic"
+    )
+    assert classic.raw_json["source"] == "template"
 
 
 async def test_openai_compat_json_mode_disabled() -> None:

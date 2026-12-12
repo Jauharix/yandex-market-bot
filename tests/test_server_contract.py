@@ -61,6 +61,19 @@ def test_compose_keeps_env_file_and_host_gateway() -> None:
     assert "ports:" not in text
 
 
+def test_marketplace_sources_strict_and_pinned_mcp() -> None:
+    example = (ROOT / ".env.example").read_text()
+    line = next(l for l in example.splitlines() if l.startswith("MARKETPLACE_SOURCES="))
+    assert line.split("=", 1)[1] == "wildberries,ozon,yandex_market,compare"
+    requirements = (ROOT / "requirements.txt").read_text()
+    assert "ru-marketplace-mcp==3.0.1" in requirements
+    assert "python:3.12-slim" in (ROOT / "Dockerfile").read_text()
+    assert "vendor/" in (ROOT / ".dockerignore").read_text()
+    gitignore = ROOT / ".gitignore"
+    if gitignore.exists():  # в образ .dockerignore его исключает
+        assert "vendor/" in gitignore.read_text()
+
+
 def test_openai_client_uses_chat_completions_bearer_and_json_object() -> None:
     import asyncio
     import json

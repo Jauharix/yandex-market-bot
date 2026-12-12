@@ -3,6 +3,9 @@
 .env
 .env.*
 !.env.example
+# Клонированный open-source репозиторий для аудита (не копируем в образ, не коммитим)
+vendor/
+.pytest_cache
 data
 __pycache__
 *.pyc

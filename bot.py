@@ -40,6 +40,13 @@ from llm import (
     generate_or_template,
     strip_html_tags,
 )
+from market_research import (
+    PRICE_CHECK_BLOCKED,
+    PRICE_CHECK_VERIFIED,
+    compare_candidate,
+    evaluate_price_gate,
+    find_deals,
+)
 from monetization import (
     BLOCKED_STATUS,
     block_unmonetized,
@@ -47,6 +54,7 @@ from monetization import (
     has_partner_marker,
     replace_affiliate_url,
 )
+from postcard import build_minimal_content
 from publishing import publish_post
 from scraper import scrape_product
 from yandex_affiliate import (
@@ -143,8 +151,13 @@ def build_service_header(post: dict[str, Any]) -> str:
     line2 = f"🏷 erid: <code>{html.escape(str(erid))}</code> | Длина поста: {char_count}/900 симв."
     try:
         script = json.loads(post.get("video_script_json") or "{}")
-        if isinstance(script, dict) and script.get("source") == "template":
-            line2 += " | ⚙️ шаблон (LLM недоступна)"
+        if isinstance(script, dict) and script.get("source") in ("template", "minimal"):
+            line2 += " | ⚙️ карточка-шаблон"
+    except (ValueError, TypeError):
+        pass
+    try:
+        if float(post.get("verified_discount_pct") or 0) > 0:
+            line2 += f" | ✅ выгода {float(post['verified_discount_pct']):.0f}%"
     except (ValueError, TypeError):
         pass
     return f"{line1}\n{line2}"
@@ -281,6 +294,12 @@ def create_router(
             "stock_amount": data.get("stock_amount", ""),
             "potential_discount": data.get("potential_discount", ""),
             "promise": data.get("promise", ""),
+            "wb_price": data.get("wb_price", ""),
+            "ozon_price": data.get("ozon_price", ""),
+            "old_price": data.get("old_price", ""),
+            "rating": data.get("rating", ""),
+            "reviews_count": data.get("reviews_count", 0),
+            "promo_code": data.get("promo_code", "") or config.default_promo_code,
         }
         affiliate_url = data.get("affiliate_url") or data.get("original_url", "")
         erid = data.get("erid", "")
@@ -309,13 +328,21 @@ def create_router(
                 "potential_discount": data.get("potential_discount", ""),
                 "stock_amount": data.get("stock_amount", ""),
                 "description": data.get("description", ""),
-                "photo_ref": data.get("photo_ref", ""),
+                "photo_ref": data.get("photo_ref", "") or data.get("photo_url", ""),
                 "affiliate_url": affiliate_url,
                 "affiliate_full_url": data.get("affiliate_full_url", affiliate_url),
                 "erid": erid,
                 "post_text": generated.post_text,
                 "video_script_json": json.dumps(generated.video_script, ensure_ascii=False, indent=2),
                 "status": "draft",
+                "price_check_status": data.get("price_check_status", ""),
+                "wb_price": data.get("wb_price", ""),
+                "ozon_price": data.get("ozon_price", ""),
+                "verified_discount_pct": data.get("verified_discount_pct", 0),
+                "rating": data.get("rating", ""),
+                "reviews_count": data.get("reviews_count", 0),
+                "promo_code": data.get("promo_code", "") or config.default_promo_code,
+                "photo_url": data.get("photo_url", ""),
             }
         )
 
@@ -510,6 +537,7 @@ def create_router(
             "/queue — показать очередь отложенного постинга\n"
             "/history — последние 10 товаров в базе\n"
             "/digest — сводка по постам и партнёрским ссылкам\n"
+            "/find &lt;запрос&gt; — реальное сравнение цен ЯМ/WB/Ozon и карточка находки\n"
             "/cancel — сбросить текущий ввод",
             parse_mode="HTML",
         )
@@ -550,12 +578,97 @@ def create_router(
             suffix = ""
             if item.get("status") == BLOCKED_STATUS and item.get("blocked_reason"):
                 suffix = f" — {html.escape(str(item['blocked_reason'])[:90])}"
+            if item.get("price_check_status") == PRICE_CHECK_VERIFIED:
+                suffix += f" | ✅ выгода {float(item.get('verified_discount_pct') or 0):.0f}%"
             lines.append(f"• #{item['id']} [{status}] {title} ({price}){suffix}")
         await message.answer("\n".join(lines), parse_mode="HTML")
 
     @router.message(Command("digest"))
     async def cmd_digest(message: Message) -> None:
         await message.answer(build_digest_text(db, config), parse_mode="HTML")
+
+    @router.message(Command("find"))
+    async def cmd_find(message: Message) -> None:
+        """Реальный поиск выгоды: compare_prices по ЯМ/WB/Ozon + минималистичная карточка."""
+        parts = (message.text or "").split(maxsplit=1)
+        query = parts[1].strip() if len(parts) > 1 else ""
+        if len(query) < 2:
+            await message.answer("Формат: <code>/find наушники беспроводные</code>", parse_mode="HTML")
+            return
+
+        wait_msg = await message.answer(
+            f"🔎 Сверяю цены: <code>{html.escape(query)}</code> "
+            "(Яндекс Маркет / Wildberries / Ozon)...",
+            parse_mode="HTML",
+        )
+        check = await compare_candidate(query, config)
+        if not check.ok:
+            outcomes = ", ".join(f"{k}: {v}" for k, v in sorted(check.outcomes.items()))
+            text = (
+                f"⛔ <b>«{html.escape(query)}» не прошёл отбор</b>\n"
+                f"Причина: {html.escape(check.reason)}\n"
+                f"Источники: <code>{html.escape(outcomes) or 'нет ответа'}</code>\n"
+                "Публикация и очередь закрыты: выгода не доказана."
+            )
+            await wait_msg.edit_text(text, parse_mode="HTML")
+            await notify_admin(message.bot, config, text, alert=True)
+            return
+
+        affiliate_url = ""
+        erid = check.erid
+        if affiliate.is_configured and check.url:
+            try:
+                link = await affiliate.create_link(check.url)
+                affiliate_url = link.best_url
+                erid = link.erid or erid
+            except AffiliateAPIError as exc:
+                await notify_admin(
+                    message.bot,
+                    config,
+                    f"⚠️ Не удалось получить партнёрскую ссылку для «{html.escape(query)}»: "
+                    f"<code>{html.escape(str(exc))}</code>",
+                    alert=True,
+                )
+
+        product_info = {
+            "title": check.title,
+            "price": check.ym_price,
+            "wb_price": check.wb_price,
+            "ozon_price": check.ozon_price,
+            "old_price": check.old_price,
+            "rating": check.rating or "",
+            "reviews_count": check.rating_count or 0,
+            "promo_code": check.promo_code,
+            "photo_url": check.image_url,
+        }
+        content = build_minimal_content(
+            product_info, affiliate_url, erid,
+            config.ad_label_template, config.ad_label_no_erid,
+        )
+        fields = check.as_post_fields()
+        fields.update(
+            {
+                "normalized_key": normalize_market_url(check.url) or f"find:{query.lower()}",
+                "affiliate_url": affiliate_url,
+                "affiliate_full_url": affiliate_url,
+                "erid": erid,
+                "post_text": content.post_text,
+                "video_script_json": json.dumps(content.video_script, ensure_ascii=False, indent=2),
+                "status": "draft",
+                "photo_ref": check.image_url,
+            }
+        )
+        post_id = db.create_post(fields)
+        post = db.get_post(post_id)
+        await wait_msg.delete()
+        if post:
+            await send_admin_preview(message.bot, config.admin_telegram_id, post)
+            await notify_admin(
+                message.bot,
+                config,
+                f"✅ Находка #{post_id}: выгода {check.discount_pct:.1f}% "
+                f"(ЯМ {check.ym_price:.0f} ₽ против лучшей {check.best_competitor_price:.0f} ₽)",
+            )
 
     @router.callback_query(PostFlow.confirm_duplicate, F.data == "dup:continue")
     async def cb_dup_continue(callback: CallbackQuery, state: FSMContext) -> None:
@@ -990,6 +1103,14 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
         ok, reason = check_monetization(post, config.ad_label_template, config.ad_label_no_erid)
         if not ok:
             await block_unmonetized(bot, db, config, post, reason, notify=send)
+            continue
+
+        price_ok, price_reason = evaluate_price_gate(post, config)
+        if not price_ok:
+            await block_unmonetized(
+                bot, db, config, post, price_reason,
+                notify=send, status=PRICE_CHECK_BLOCKED,
+            )
             continue
 
         try:

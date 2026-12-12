@@ -1,84 +1,129 @@
 # READY_REPORT — yandex-market-bot (ветка `deploy/server`)
 
-Обновлено: 2026-12-12 (MSK). Режим: автономная ночная подготовка + ночная разработка, без уточняющих вопросов, без субагентов, без запуска боевых контейнеров, без вывода секретов.
+Обновлено: 2026-12-12 (MSK). Режим: автономные ночные задачи, без уточняющих вопросов, без субагентов, без запуска прод-контейнеров, без вывода секретов. Последняя ночь — реальный поиск цен через `ru-marketplace-mcp` и минималистичные карточки (разд. 10).
 
 ## 0. Статус gate
 
 - Явного «ОК» на запуск **нет**. `docker compose up` **не выполнялся**, контейнер `yanmarket-bot` **не создан**, публикаций в каналы **не было**, финансовых операций **не было**, другие проекты не тронуты.
-- `docker compose build` выполнен (прямо разрешён заданием). Все проверки — одноразовые `docker compose run --rm --no-deps --entrypoint ...` с подменой entrypoint: `bot.py` ни разу не запускался, polling не начинался.
-- Итог: код, конфиг, образ и 64 теста готовы; для реального старта по-прежнему нужны `.env` с реальными значениями и «ОК». Ollama **больше не является блокером** (есть OpenAI-совместимый API и шаблонный фолбэк).
+- `docker compose build` выполнен (разрешён заданием). Все проверки — одноразовые `docker compose run --rm --no-deps --entrypoint ...`: `bot.py` ни разу не запускался, polling не начинался.
+- Итог: код, конфиг, образ и **93 теста** готовы; для старта нужны `.env` с реальными значениями и «ОК». Ollama не блокер; **главный блокер сейчас — WB/Ozon с IP датацентра** (разд. 10.4).
 
-## 1. Что реализовано за вторую ночь (по MONETIZATION_AND_MVP_PLAN.md, разд. 2)
+## 1. Что реализовано (по MONETIZATION_AND_MVP_PLAN.md, разд. 2)
 
-| Пункт задания | Реализация |
+| Пункт | Реализация |
 |---|---|
-| 1. OpenAI-совместимый API вместо Ollama | `config.py`: `LLM_PROVIDER` (`auto`/`openai_compat`/`ollama`), `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `LLM_JSON_MODE`, `LLM_ENABLE_FALLBACK`. `llm.py`: `OpenAICompatClient` (POST `<base>/chat/completions`, `Authorization: Bearer`, `response_format: {"type":"json_object"}`, разбор `choices[0].message.content`), `LLMClient` (цепочка провайдеров), `build_llm_client()`. **Только httpx, openai SDK не добавлялся** (по аудиту `deploy/server/READY_REPORT.md`), модель по умолчанию `hy4-flash`. Ollama сохранена как опциональный фолбэк (`OllamaClient`, `/api/chat`). |
-| 2. Жёсткая защита комиссии | `monetization.py`: `check_monetization()` (непустая ссылка ≠ исходной, хост Яндекс Маркета, партнёрский маркер `erid`/`clid`/`utm`/`ref` или короткий `/cc/`/`ya.cc`, ссылка реально есть в тексте, маркировка рекламы), `block_unmonetized()` → статус `blocked_no_affiliate` + алерт админу с причиной. Вызывается в `publishing.publish_post()` (кнопка «Опубликовать сейчас») и в `process_scheduled_queue()` (отложенная очередь). Кнопка `link:<id>` + FSM `wait_fix_link` для ввода готовой ссылки с пересборкой `post_text` (`replace_affiliate_url`). Дополнительно: `YandexAffiliateClient.create_link()` отклоняет ответ API без ссылки/маркера. |
-| 3. Остальные улучшения воронки (Y1/Y3) | **Y1** — 4 шаблона продающих карточек с ценой/скидкой/вознаграждением/остатком (`build_template_post`, `build_template_content`), `generate_or_template()` в `bot.py`: при недоступности всех LLM черновик всё равно создаётся, в шапке предпросмотра «⚙️ шаблон». **Y3** — ретраи LLM/API (`_post_json`, `_get_payload`: сетевые ошибки, 429, 5xx, `API_RETRY_ATTEMPTS`/`API_RETRY_BACKOFF_SECONDS`), ретраи очереди 5/15/60 мин с `retry_count`/`next_attempt_at` и переходом в `failed` + алерт, единая `notify_admin()` (+ `ALERTS_CHAT_ID`), ежедневный дайджест в 21:00 по `TIMEZONE` и `/digest`, уведомления об ошибках API Яндекса, LLM, канала, блокировках, новых черновиках и публикациях. Улучшена дедупликация: `normalize_market_url` убирает трекинг-параметры, фрагмент, регистр хоста и завершающий слэш. |
-| 4. Тесты, сборка, коммит, отчёт | `tests/` (9 файлов, **68 тестов**), `requirements-dev.txt`, `pytest.ini`, `README.md`, этот отчёт. Образ пересобран, тесты и проверки прогнаны **внутри контейнера**. |
+| OpenAI-совместимый API вместо Ollama | `config.py`: `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_TIMEOUT`, `LLM_TEMPERATURE`, `LLM_JSON_MODE`, `LLM_ENABLE_FALLBACK`. `llm.py`: `OpenAICompatClient` (POST `<base>/chat/completions`, `Authorization: Bearer`, `response_format: {"type":"json_object"}`, разбор `choices[0].message.content`), `LLMClient`, `build_llm_client()`. **Только httpx, openai SDK не добавлялся**, модель по умолчанию `hy4-flash`. Ollama — опциональный фолбэк. |
+| Жёсткая защита комиссии | `monetization.check_monetization()` (непустая ссылка ≠ исходной, хост Маркета, маркер `erid`/`clid`/`utm`/`ref` или `/cc/`/`ya.cc`, ссылка в тексте, маркировка рекламы), `block_unmonetized()` → `blocked_no_affiliate` + алерт с причиной. Вызывается в `publishing.publish_post()` и `process_scheduled_queue()`. Кнопка `link:<id>` + FSM `wait_fix_link`. `YandexAffiliateClient.create_link()` отклоняет ответ без ссылки/маркера. |
+| Y1/Y3 | 4 классических шаблона + шаблонный фолбэк, ретраи LLM/API и очереди 5/15/60 → `failed`, единые алерты, `ALERTS_CHAT_ID`, дайджест 21:00 и `/digest`, дедупликация `normalize_market_url`. |
+| Тесты, сборка, отчёт | `tests/` (12 файлов, **93 теста**), `requirements-dev.txt`, `pytest.ini`, `README.md`, этот отчёт. Тесты и живой пробник прогнаны **внутри контейнера**. |
 
-Новые модули: `alerts.py`, `monetization.py`, `publishing.py`, `digest.py`; переписаны `config.py`, `llm.py`, `db.py`; точечно обновлены `bot.py`, `yandex_affiliate.py`, `Dockerfile`, `.env.example`, `.env`, `README.md`, `deploy/server/.env.opencode.example`.
+## 2. Архитектура и конфиг-стек
 
-## 2. Архитектура и трассировка конфигурации
-
-- Приложение: aiogram 3.x, **Telegram long polling** + `AsyncIOScheduler` (тик 60 с для очереди, cron-джоба дайджеста). Веб-сервера/порта/health-роутов по-прежнему **нет** → `127.0.0.1:8087` не биндится (порт свободен).
-- Хранилище: `sqlite3`, `Database(config.db_path)`, таблица `posts`. Миграция `init_db()` добавляет **только недостающие** столбцы (`retry_count`, `next_attempt_at`, `blocked_reason` и остальные) через `PRAGMA table_info` + `ALTER TABLE ADD COLUMN`; файл БД не пересоздаётся и не удаляется. `get_due_queued_posts()` учитывает `next_attempt_at`; `get_digest_stats()` считает сводку.
-- `config.py` → `load_dotenv()` + `os.getenv`: единственный источник значений приложения — окружение процесса. `.env` в образ **не копируется** (`.dockerignore`), значения приходят из `env_file: .env` и `environment:` compose. Раздвоенного конфиг-стека и вложенных `data/.env` нет.
-- `DB_PATH=/app/data/yanmarket.db` → bind `./data:/app/data` → хост `~/projects/yandex-market-bot/data/yanmarket.db`. `ZoneInfo("Europe/Moscow")` внутри образа работает.
-- **Цепочка LLM**: `LLMClient` строит порядок по `LLM_PROVIDER` (`auto` = openai_compat при заполненных ключах, иначе Ollama), отбрасывает не настроенных, при `LLM_ENABLE_FALLBACK=false` оставляет одного; при ошибке первого пробует второго, если все упали — `LLMError`, который `generate_or_template()` превращает в шаблонный черновик. Текущая конфигурация сервера (`LLM_BASE_URL`/`LLM_API_KEY` пусты, Ollama отсутствует) → цепочка `Ollama`, фактически текст по шаблону; при заполнении `LLM_BASE_URL` и `LLM_API_KEY` (`LLM_PROVIDER=auto` переключится сам) основной становится OpenAI-совместимый API (OpenCode Go `https://opencode.ai/zen/go/v1`), модель по умолчанию `hy4-flash`, Ollama остаётся фолбэком. `DEFAULT_OPENAI_MODEL` в `config.py` задаёт дефолт, если `LLM_MODEL` не указан.
-- **Публикация**: `cb_publish_now` → `publishing.publish_post()`; `process_scheduled_queue()` → проверка `check_monetization()` → `send_post_content()` → статус `published` или ретрай/`failed`. Отправка в канал физически возможна только после прохождения guard.
+- aiogram 3.x, **Telegram long polling** + `AsyncIOScheduler` (тик 60 с, cron дайджеста). Веб-порта нет → `127.0.0.1:8087` не биндится.
+- Хранилище: `sqlite3`, `posts`. `init_db()` добавляет только недостающие столбцы через `PRAGMA table_info` + `ALTER TABLE` (в т.ч. `price_check_status`, `wb_price`, `ozon_price`, `verified_discount_pct`, `rating`, `reviews_count`, `promo_code`, `photo_url`), файл БД не удаляется/не пересоздаётся.
+- `.env` в образ **не копируется**; значения приходят из `env_file: .env` compose. `environment:` содержит только `DB_PATH` (перекрытие `OLLAMA_URL` удалено по аудиту). `docker compose config -q` OK.
+- `DB_PATH=/app/data/yanmarket.db` → `./data:/app/data`; `ZoneInfo("Europe/Moscow")` работает; процесс под `UID/GID 1000`.
+- **Цепочка LLM**: `auto` выбирает openai_compat при заполненных `LLM_BASE_URL`/`LLM_API_KEY`, иначе Ollama; при ошибке пробует фолбэк, затем `generate_or_template()` собирает карточку по шаблону.
 
 ## 3. Безопасность, секреты, зависимости
 
-- `.env`: 31 ключ. Санитизированный статус чувствительных: `BOT_TOKEN` `<пусто>`, `ADMIN_TELEGRAM_ID` `<пусто>`, `CHANNEL_ID` `<пусто>`, `LLM_API_KEY` `<пусто>`, `YANDEX_API_TOKEN` `<пусто>`, `ALERTS_CHAT_ID` `<пусто>`. Несекретные значения: `LLM_PROVIDER=auto`, `LLM_MODEL=hy4-flash` (модель по умолчанию), `LLM_TIMEOUT=60`, `LLM_JSON_MODE=true`, `LLM_ENABLE_FALLBACK=true`, `API_RETRY_ATTEMPTS=3`, `API_RETRY_BACKOFF_SECONDS=1`, `QUEUE_RETRY_DELAYS_MINUTES=5,15,60`, `DAILY_DIGEST_HOUR=21`, `TIMEZONE=Europe/Moscow`, `DB_PATH=/app/data/yanmarket.db`, `OLLAMA_URL=http://host.docker.internal:11434` и др. `.env` — `600 deploy:deploy`, gitignored.
-- Ключей с правом вывода средств **нет** (скан имён по `withdraw|payout|transfer|private_key|seed|mnemonic|wallet|card|crypto|qiwi|yoomoney|payment|cash|money` — пусто). `LLM_API_KEY` — ключ генерации текста (Bearer), `YANDEX_API_TOKEN` — OAuth генерации партнёрской ссылки, `BOT_TOKEN` — доступ к админ-боту и публикации в канал; ни один не даёт вывода средств. Денежных переводов, заказов и платежей код не выполняет.
-- Ключ нигде не попадает в тексты ошибок/логи: `OpenAICompatClient` кладёт его только в заголовок `Authorization`, `_post_json` не печатает заголовки; тест `test_openai_compat_never_leaks_api_key_in_errors` это проверяет. Плейсхолдеры `replace_with_your_bot_token` / `@your_channel_username` остались только в `.env.example`.
-- Зависимости: `aiogram>=3.13,<4`, `httpx>=0.27,<1`, `python-dotenv>=1.0.1,<2`, `APScheduler>=3.10.4,<4`; dev: `pytest>=8,<10`, `pytest-asyncio>=0.23,<2`. Разрешилось: `aiogram 3.34.0`, `httpx 0.29.0`, `python-dotenv 1.2.4`, `APScheduler 3.11.3`, `pytest 9.2.0`, `pytest-asyncio 1.5.0` (+ `aiohttp 3.14.5`, `pydantic 2.14.4`, `tzlocal 5.4.5`). `pip check` → `No broken requirements found`. Риск: диапазоны, а не фиксации; перед продом можно зафиксировать `pip freeze`.
-- `git check-ignore`: `.env`, `data/.env`, `*.db`, `__pycache__`, `.venv/` — IGNORED; `.env.example` — TRACKED. `.gitignore` дополнен сессиями/кэшами/логами/WAL-SHM. `.dockerignore` исключает `.git`, `.env`, БД, кэши, `READY_REPORT.md` — проверено внутри образа: `find /app -name .env -o -name '*.db'` пусто.
+- `.env`: 40 ключей. Чувствительные пусты: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`, `LLM_API_KEY`, `YANDEX_API_TOKEN`, `ALERTS_CHAT_ID`, `DEFAULT_PROMO_CODE`. Несекретные: `LLM_PROVIDER=auto`, `LLM_MODEL=hy4-flash`, `MARKETPLACE_SOURCES=wildberries,ozon,yandex_market,compare`, `MIN_REAL_DISCOUNT_PCT=15`, `MIN_RATING=4.0`, `MIN_REVIEWS=10`, `REQUIRE_PRICE_CHECK=true`, `POST_STYLE=minimal`, `PRICE_CHECK_TIMEOUT=60`, `DAILY_DIGEST_HOUR=21` и др. `.env` — `600 deploy:deploy`, gitignored.
+- Ключей с правом вывода средств **нет**. `LLM_API_KEY` (Bearer генерация текста), `YANDEX_API_TOKEN` (OAuth ссылок), `BOT_TOKEN` (админ-бот), `WB_API_KEY`/`OZON_API_KEY` — read-only каталоги; ни один не даёт вывода средств. Ключи не попадают в ошибки/логи/отчёты (тест `test_openai_compat_never_leaks_api_key_in_errors`).
+- prod-зависимости: `aiogram>=3.13,<4`, `httpx>=0.27,<1`, `python-dotenv>=1.0.1,<2`, `APScheduler>=3.10.4,<4`, **`ru-marketplace-mcp==3.0.1`** (Python ≥3.12); dev: `pytest>=8,<10`, `pytest-asyncio>=0.23,<2`. `pip check` → OK. `python:3.12-slim` в Dockerfile.
 
-## 4. Адаптация под сервер (простейший рабочий вариант)
+## 4. Адаптация под сервер
 
-- PostgreSQL/Redis/`app_net` **не нужны** (SQLite + APScheduler): БД `yandex_market` не создавалась, `REDIS_DB=2` не задавался, shared-сервисы не тронуты. В compose только стандартная сеть проекта (неявно).
-- `Dockerfile`: `python:3.11-slim`, `COPY requirements*.txt ./` + установка prod и dev-зависимостей, `COPY . ./` (безопасность обеспечивает `.dockerignore`), `chown 1000:1000 /app/data`, `USER 1000:1000` под владельца `./data`. Проверено в образе: `uid=1000 gid=1000`, `/app/data` `1000:1000`, `WRITE_OK`.
-- `docker-compose.yml`: **`environment.OLLAMA_URL` удалён по аудиту** (`deploy/server/READY_REPORT.md`, п. 5.3) — строка перекрывала `.env`. Теперь `OLLAMA_URL` и все `LLM_*` приходят авторитетно из `env_file: .env`; в `environment:` остался только `DB_PATH` (совпадает со значением `.env`), `extra_hosts` host-gateway и `volumes: ./data:/app/data` не менялись, `ports:` отсутствует. `docker compose config -q` → OK, разрешённый `OLLAMA_URL` = `http://host.docker.internal:11434` (из `.env`), `LLM_MODEL` = `hy4-flash`.
+- PostgreSQL/Redis/`app_net` **не нужны** (SQLite + APScheduler); shared-сервисы не тронуты. `ports:` отсутствует.
+- `Dockerfile`: `python:3.12-slim`, `COPY requirements*.txt ./`, `COPY . ./` (безопасность через `.dockerignore`), `chown 1000:1000 /app/data`, `USER 1000:1000`.
+- `.dockerignore`/`.gitignore` исключают клон `vendor/` (третьи исходники не коммитятся и не попадают в образ).
 
-## 5. Сборка, тесты и проверки (фактические результаты)
+## 5. Сборка, тесты, проверки
 
-- `docker compose build` → успех, образ `yandex-market-bot-yanmarket-bot:latest` (пересобран с dev-зависимостями и тестами). Штатные предупреждения pip про root и новую версию pip — не влияют (дальше uid 1000).
-- `docker compose run --rm --no-deps --entrypoint pytest yanmarket-bot -q` → **68 passed, 0 failed**. Состав: `test_affiliate.py` (15), `test_alerts_digest.py` (4), `test_config.py` (6), `test_db.py` (7), `test_monetization.py` (14), `test_openai_compat.py` (12), `test_publishing.py` (3), `test_queue.py` (3), `test_server_contract.py` (4).
-- Покрытие ключевых сценариев: мок OpenAI-совместимого API через `httpx.MockTransport` (форма запроса, Bearer, `response_format`, ретраи 500/429, сброс неподдерживаемого `response_format`, отсутствие утечки ключа, `<think>`/markdown), фолбэк OpenAI → Ollama, шаблонный фолбэк, **блокировка «голой» ссылки** (3+ кейса: `-`, помеченный текст без ссылки, ссылка без маркера, чужой хост, без маркировки), короткие `ya.cc`/`/cc/` позитивные кейсы, замена ссылки, ретраи API Яндекса и отклонение ответа без маркера, дедупликация, миграция БД, выборка очереди с `next_attempt_at`, **3 ретрая очереди → failed**, публикация и алерты, дайджест, конфиг.
-- Дополнительно в контейнере: импорты всех модулей (`IMPORTS_OK`), `pip check` OK, `load_config()` → `provider=auto`, `openai_compat_configured=False`, `LLM chain: Ollama`, `retries=3`, `queue delays=(5,15,60)`, `digest hour=21`; `docker compose config -q` OK; `.env` и БД внутри образа отсутствуют.
-- `docker ps -a`: боевой контейнер `yanmarket-bot` отсутствует. `dropship-bot`, `shared-postgres`, `shared-redis` работали всё время и не изменялись. В ходе прогонов сторонними процессами на сервере появлялись контейнеры других проектов — к этой задаче отношения не имеют, не трогались. Сеть `yandex-market-bot_default` создана compose автоматически при одноразовых прогонах, оставлена как есть; `app_net`/firewall не менялись.
+- `docker compose build` → успех; `pytest` внутри контейнера → **93 passed, 0 failed** (12 файлов: 15+4+6+7+11+14+12+8+5+3+3+5).
+- Покрытие: мок OpenAI-совместимого API через `httpx.MockTransport`, фолбэки LLM, блокировка «голой» ссылки, ретраи API/очереди, миграция БД, дайджест, **мок compare_prices/compare_verify_offer**, порог выгоды/рейтинга/отзывов, минималистичная карточка и гейт проверки цены в publish/queue, контракт `MARKETPLACE_SOURCES`.
+- `docker ps -a`: боевой контейнер отсутствует; `dropship-bot`, `shared-postgres`, `shared-redis` не изменялись.
 
-## 6. Что нужно для запуска (ресурсы)
+## 6. Что нужно для запуска
 
-1. `.env` (`600`, gitignored): заполнить `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`; для генерации ссылок через API — `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID`/`YANDEX_CLID`.
-2. **LLM (на выбор)**: OpenAI-совместимый API — `LLM_PROVIDER=openai_compat`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (пример для OpenCode Go — `deploy/server/.env.opencode.example`); либо локальная Ollama + `qwen3:14b` (не обязательна); либо ничего — сработает шаблонный фолбэк. Ключ в git и в отчёты не попадает.
-3. Исходящий HTTPS к `api.telegram.org`, `market.yandex.ru`, `api.content.market.yandex.ru` и (при OpenAI-совместимом провайдере) к его базовому URL; бот с правами администратора в целевом канале.
-4. Хост-папка `./data` (`deploy:deploy`) под `yanmarket.db`; БД и таблица создадутся при старте, миграция добавит новые столбцы при необходимости.
-5. `docker compose up -d` после «ОК» — единственная команда запуска. `127.0.0.1:8087`, shared-postgres/redis и Ollama **не требуются**.
+1. `.env`: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`; для `/cc/`-ссылок — `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID`/`YANDEX_CLID`.
+2. LLM: `LLM_BASE_URL` + `LLM_API_KEY` (OpenCode Go), иначе шаблонные карточки.
+3. Для WB/Ozon: opt-in read-only ключи `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` (или Chrome CDP sidecar), иначе `REQUIRE_PRICE_CHECK=true` честно блокирует публикации.
+4. Исходящий HTTPS к Telegram, Маркету, API коннектора; бот-админ в канале; `./data` под SQLite.
+5. `docker compose up -d` после «ОК».
 
 ## 7. Блокеры и риски
 
-- **Б-1 (блокер старта, сохраняется)**: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID` пусты → `load_config()` бросит `ValueError` при старте. Сделано намеренно. Требуется заполнение администратором.
-- **Б-2 (снят)**: Ollama больше не единственная точка отказа — есть OpenAI-совместимый провайдер, фолбэк на Ollama и шаблонный текст; черновик создаётся при любом состоянии LLM.
-- **Б-3 (проверка перед стартом)**: права бота-администратора в канале; при отказе канала теперь ретраи 5/15/60 мин и алерт, а не вечный `failed`.
-- **Б-4 (новый, по дизайну)**: без валидной партнёрской ссылки пост **не публикуется** — статус `blocked_no_affiliate`, алерт с причиной, кнопка ввода ссылки. Это и есть требуемая защита комиссии, но администратору нужно вводить готовую ссылку из кабинета Дистрибуции (ручной фолбэк при пустом `YANDEX_API_TOKEN`).
-- **Р-1**: `restart: unless-stopped` — после «ОК» контейнер сам поднимется при перезагрузке демона.
-- **Р-2**: при старте APScheduler включается сразу; посты в `queued` с наступившим `scheduled_at` уйдут в канал в течение минуты (но только прошедшие guard). Сейчас `data/` пуста, БД нет.
-- **Р-3**: версии зависимостей не зафиксированы; `pip`-warning про `/.cache/pip` под uid 1000 безвреден; в образе лежат dev-зависимости и тесты (~небольшое увеличение размера) — осознанный компромисс ради запуска тестов внутри контейнера.
-- **Р-4**: `/digest`, `/queue`, `/history` показывают статусы `blocked_no_affiliate`, `retry_count`, `next_attempt_at`, причину блокировки.
+- **Б-1**: пустые 3 ключа `.env` → `ValueError` при старте (намеренный gate).
+- **Б-4**: без партнёрской `/cc/`-ссылки пост не публикуется (`blocked_no_affiliate` + алерт).
+- **Б-5 (главный, новый)**: WB и Ozon блокируют датацентр (`HTTP 403` у WB, `transport_down` у Ozon) без Chrome CDP или официальных API-ключей. `compare_prices` отвечает `complete=false`, поэтому новые проверки не пропускают ни один товар — **канал не запустится «в один клик» без разблокировки WB/Ozon**.
+- **Р-1..Р-4**: `restart: unless-stopped`, APScheduler стартует сразу, диапазоны версий, `/digest`/`/queue`/`/history` показывают статусы.
 
 ## 8. План на утро
 
-1. Заполнить `.env` (п. 6.1) и, при желании, ключи LLM-провайдера (п. 6.2) — можно до «ОК».
-2. Проверить права бота в канале и при необходимости зафиксировать версии зависимостей.
-3. Дать «ОК» → `docker compose up -d` (ветка `deploy/server`, образ собран).
-4. Проверить `docker compose ps`, санитизированные логи (счётчик `ERROR|Traceback|Exception|CRITICAL`), `pragma integrity_check` БД, `/start`, создание черновика и предпросмотр; убедиться, что публикация без партнёрской ссылки блокируется с алертом.
-5. Только после отдельного «ОК» — прод/LIVE и реальные публикации в канал; сейчас их не было.
+1. Вставить ключи из разд. 10.6 (и при необходимости поднять Chrome CDP).
+2. `docker compose run --rm --no-deps --entrypoint python yanmarket-bot tools/probe_prices.py` — убедиться, что `complete: True` по всем 3 площадкам.
+3. «ОК» → `docker compose up -d` → `/find <запрос>` → предпросмотр → публикация.
+4. Только после отдельного «ОК» — прод/LIVE и реальные публикации.
 
-**Gate status: ожидание «ОК». Образ пересобран, 68 тестов зелёные внутри контейнера, боевой контейнер не создан, публикации и финансовые операции не производились.**
+**Gate status: ожидание «ОК». Образ пересобран, 93 теста зелёные, боевой контейнер не создан, публикаций и финансовых операций не производилось.**
 
 ## 9. Историческая справка (закрыто)
 
-Разд. 10 прежней версии отчёта описывал не применённый «патч-конфиг OpenCode Go»: `llm.py` был жёстко завязан на Ollama `/api/chat`, требовался патч и удаление строки `environment.OLLAMA_URL` в compose. **Патч реализован в этой ветке**: появились `LLM_*` ключи и `OpenAICompatClient` (только httpx, без openai SDK), модель по умолчанию `hy4-flash`, строка `environment.OLLAMA_URL` из compose удалена (п. 5.3 аудита), `env_file: .env` теперь авторитетен; `deploy/server/.env.opencode.example` переписан под новый интерфейс, `DB_PATH`/`extra_hosts`/`volumes` оставлены как в аудите. Блокер Б-2 закрыт; контракт зафиксирован тестами `test_server_contract.py`.
+Патч OpenCode Go реализован: `LLM_*` ключи и `OpenAICompatClient` на httpx, дефолт `hy4-flash`, строка `environment.OLLAMA_URL` удалена, `env_file: .env` авторитетен. Блокер Ollama закрыт.
+
+---
+
+## 10. Ночная разработка: реальный поиск цен и минималистичные карточки
+
+### 10.1 Подключение репозитория
+
+- Клон `https://github.com/Vladimir-Human/ru-marketplace-mcp` (v3.0.1, 51 площадка) в `~/projects/yandex-market-bot/vendor/ru-marketplace-mcp` (`--depth 1`), gitignored/`dockerignored`, в образ не копируется.
+- Установка проверена **через uv в Docker**: `python:3.12-slim` + `pip install uv` → `uv sync --frozen --no-dev` (uv 0.13.15, `uv.lock`), `SELECTED: ['compare','ozon','wildberries','yandex_market']`, `compare_sources().searchable = ['wildberries','yandex_market','ozon']`.
+- Для приложения выбран **in-process** путь без отдельного MCP-сервиса: `ru-marketplace-mcp==3.0.1` зафиксирован в `requirements.txt`, `market_research.py` вызывает `compare_connector.server.compare_prices` / `compare_verify_offer` напрямую поверх уже установленного httpx. `MARKETPLACE_SOURCES=wildberries,ozon,yandex_market,compare` — строго 4 источника, лишние коннекторы/токены не поднимаются.
+- Образ переведён на `python:3.12-slim` (коннектор требует ≥3.12); остальные зависимости совместимы.
+
+### 10.2 Интеграция проверки цены
+
+- `market_research.py`: `parse_comparison()` разбирает `CompareResponse` (цены `price_rub` только `regular`, без Wallet/Карты/Пэй, `in_stock`), `best_offer()`, `evaluate()`, `evaluate_price_gate()`, `compare_candidate()`, `find_deals()`; `compare_verify_offer()` перечитывает карточку ЯМ (ошибка верификации не роняет пайплайн, но помечается).
+- Порог: `MIN_REAL_DISCOUNT_PCT` (15%) считается относительно **лучшей** цены WB/Ozon; требуются `complete=true`, все 3 цены, рейтинг `MIN_RATING` и `MIN_REVIEWS` оценок. Частичное сравнение = «выгода не доказана» → отказ.
+- Гейт `evaluate_price_gate()` стоит и в `publishing.publish_post()` (кнопка «Опубликовать сейчас»), и в `process_scheduled_queue()` (очередь): `price_check_status != verified` → `blocked_no_price_check` + алерт админу с причиной. `REQUIRE_PRICE_CHECK` отключаем.
+- `/find <запрос>`: реальный `compare_prices`, при успехе — генерация `/cc/`-ссылки через `YandexAffiliateClient` (если настроен), минималистичная карточка, черновик в БД со всеми полями верификации, предпросмотр и алерт. При отказе — отчёт по `source_outcomes` и алерт.
+- Новые поля БД (`price_check_status`, `wb_price`, `ozon_price`, `verified_discount_pct`, `rating`, `reviews_count`, `promo_code`, `photo_url`) добавлены безопасной миграцией; `/history` показывает подтверждённую выгоду.
+
+### 10.3 Минималистичный шаблон по умолчанию
+
+`postcard.py` + `POST_STYLE=minimal` (классика осталась через `POST_STYLE=classic`):
+
+- Фото товара (`photo_ref` = `image_url` из выдачи; `send_post_content` отправляет caption с фото, с фолбэком на скачивание URL).
+- Короткое название (≤64) + `⭐ рейтинг · N оценок`.
+- Одна строка: `ЯМ: 600 ₽ (WB: 1 190 ₽ · Ozon: 1 050 ₽)` либо `Старая 1 190 ₽ > Новая 600 ₽`.
+- Копируемый промокод `<code>...</code>`, если есть.
+- Обязательная `<a href="https://market.yandex.ru/cc/...">` — проходит `check_monetization()`; компактная маркировка `Реклама. … erid: …`.
+- ≤900 видимых символов, ≤6 строк, без ИИ-штампов.
+
+### 10.4 Живая проверка на этом сервере (честно)
+
+`docker compose run --rm --no-deps --entrypoint python yanmarket-bot tools/probe_prices.py` для 3 тестовых товаров:
+
+| Запрос | Яндекс Маркет | WB | Ozon | Итог |
+|---|---|---|---|---|
+| наушники беспроводные | `ok`, 5 офферов, 574 ₽, рейтинг 4.7 / 926 оценок | `blocked` | `blocked` | `complete=False`, публикация закрыта |
+| миска для животных | `blocked` (в этом прогоне; в ручном прогоне было `ok`, 263 ₽) | `blocked` | `blocked` | `complete=False` |
+| набор специй | `ok`, 876 ₽, рейтинг 5.0 / 842 оценки | `blocked` | `blocked` | `complete=False` |
+
+- Предварительные прямые прогоны `compare_prices` (3 запроса) дали по 5 офферов ЯМ с реальными ценами: наушники 574 ₽, миска 263 ₽, набор специй 549 ₽ — **поиск по Яндекс Маркету работает без банов**.
+- **WB**: `HTTP 403` с IP датацентра → `wb_search.dom_fallback` требует Chrome CDP на `127.0.0.1:9222`, который не запущен. **Ozon**: `Tier-1 (curl_cffi) blocked AND Tier-2 (CDP) unreachable` (curl_cffi 0.17.1 установлен — не помогло). `compare_verify_offer` для карточек ЯМ в ряде случаев даёт `yandex_card: upstream HTTP 302` — верификация опциональна и обработана.
+- Сделанные попытки обхода: `uv sync` (успех), `pip install ru-marketplace-mcp` (успех), `curl-cffi` (не помог), запрос `compare_verify_offer` (302). Официальные API-ключи и Chrome CDP требуют действий администратора — это и есть **Б-5**. Никаких «сопоставимых» цен WB/Ozon не выдумывалось: гейт честно блокирует публикацию.
+
+### 10.5 Тесты и сборка
+
+- `docker compose build` (python 3.12.16) → успех; **93 passed** в контейнере (12 файлов: 15+4+6+7+11+14+12+8+5+3+3+5). Добавлены 24 теста в 3 новых файла и 1 контрактный тест к прежним 68.
+- Живой пробник `tools/probe_prices.py` печатает цены/статусы/пример карточки, не публикует и не пишет в БД.
+
+### 10.6 Ключи `.env`, которые остаётся вставить после обеда
+
+Обязательные для старта: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`.
+Для `/cc/`-ссылок (иначе guard блокирует публикацию): `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID` (или `YANDEX_CLID`); `YANDEX_DEFAULT_ERID` при необходимости.
+Для LLM-генерации (не обязательно — карточки по шаблону): `LLM_BASE_URL`, `LLM_API_KEY`; `LLM_MODEL` уже `hy4-flash`, `LLM_PROVIDER=auto`.
+**Для разблокировки WB/Ozon (снимает Б-5)**: `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` (opt-in read-only API коннектора); опционально `YANDEX_MARKET_API_KEY`. Альтернатива — Chrome CDP sidecar с `CHROME_CDP_HOST`/`CHROME_CDP_PORT` (без ключей). Также `DEFAULT_PROMO_CODE`, если есть промокод.
+Уже заданы и менять не нужно: `MARKETPLACE_SOURCES`, `MIN_REAL_DISCOUNT_PCT`, `MIN_RATING`, `MIN_REVIEWS`, `REQUIRE_PRICE_CHECK`, `POST_STYLE`, `PRICE_CHECK_TIMEOUT`, `COMPARE_PER_SOURCE_LIMIT`, `DB_PATH`, `TIMEZONE`.

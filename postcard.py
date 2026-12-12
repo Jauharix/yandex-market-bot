@@ -1,0 +1,130 @@
+"""Минималистичная карточка товара (стиль крупных скидочных каналов), шаблон по умолчанию.
+
+Фото (photo_ref) + короткое название/рейтинг + одна строка сравнения цен +
+копируемый промокод + обязательная партнёрская ссылка + компактная маркировка erid.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from typing import Any
+
+from llm import GeneratedContent, build_ad_label, strip_html_tags
+
+
+def _money(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (int, float)):
+        return f"{value:,.0f} ₽".replace(",", " ")
+    text = str(value).strip()
+    return text if "₽" in text else (f"{text} ₽" if re.fullmatch(r"[\d\s.,]+", text) else text)
+
+
+def short_title(title: str, limit: int = 64) -> str:
+    clean = re.sub(r"\s+", " ", (title or "").strip())
+    if not clean:
+        return "Находка на Яндекс Маркете"
+    if len(clean) <= limit:
+        return clean
+    cut = clean[: limit - 1].rstrip(" ,;:-")
+    return f"{cut}…"
+
+
+def build_minimal_post(
+    product_info: dict[str, Any],
+    affiliate_url: str,
+    erid: str,
+    ad_label_template: str,
+    ad_label_no_erid: str,
+    *,
+    max_visible_chars: int = 900,
+) -> str:
+    """HTML-пост: 4–5 коротких строк, без ИИ-штампов, ≤900 видимых символов."""
+    title = short_title(str(product_info.get("short_title") or product_info.get("title") or ""))
+    ym_price = _money(product_info.get("price"))
+    wb_price = _money(product_info.get("wb_price"))
+    ozon_price = _money(product_info.get("ozon_price"))
+    old_price = _money(product_info.get("old_price"))
+
+    rating = product_info.get("rating")
+    reviews = product_info.get("reviews_count") or product_info.get("rating_count")
+    rating_line = ""
+    try:
+        rating_num = float(rating)
+        reviews_num = int(reviews)
+        if rating_num > 0 and reviews_num > 0:
+            rating_line = f"⭐ {rating_num:.1f} · {reviews_num:,} оценок".replace(",", " ")
+        elif rating_num > 0:
+            rating_line = f"⭐ {rating_num:.1f}"
+    except (TypeError, ValueError):
+        pass
+
+    if wb_price and ozon_price and ym_price:
+        compare_line = f"ЯМ: {ym_price} (WB: {wb_price} · Ozon: {ozon_price})"
+    elif old_price and ym_price:
+        compare_line = f"Старая {old_price} > Новая {ym_price}"
+    elif ym_price:
+        compare_line = f"ЯМ: {ym_price}"
+    else:
+        compare_line = "Цена в карточке"
+
+    promo = str(product_info.get("promo_code") or "").strip()
+    promo_line = f"🎟 Промокод: <code>{html.escape(promo)}</code>" if promo else ""
+
+    safe_url = html.escape((affiliate_url or "").strip(), quote=True)
+    link_line = (
+        f'<a href="{safe_url}">Смотреть на Яндекс Маркете →</a>' if safe_url else "Яндекс Маркет"
+    )
+    label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
+
+    blocks = [f"<b>{html.escape(title)}</b>"]
+    if rating_line:
+        blocks.append(html.escape(rating_line))
+    blocks.append(html.escape(compare_line))
+    if promo_line:
+        blocks.append(promo_line)
+    blocks.append(link_line)
+    blocks.append(f"<i>{html.escape(label)}</i>")
+    text = "\n".join(blocks)
+
+    # Жёсткий лимит: режем только название, ссылку и маркировку не трогаем
+    if len(strip_html_tags(text)) > max_visible_chars:
+        excess = len(strip_html_tags(text)) - max_visible_chars
+        title = short_title(title, max(20, len(title) - excess - 1))
+        blocks[0] = f"<b>{html.escape(title)}</b>"
+        text = "\n".join(blocks)
+    return text
+
+
+def build_minimal_content(
+    product_info: dict[str, Any],
+    affiliate_url: str,
+    erid: str,
+    ad_label_template: str,
+    ad_label_no_erid: str,
+    regenerate: bool = False,
+) -> GeneratedContent:
+    """Возвращает GeneratedContent для пайплайна generate_or_template()."""
+    post_text = build_minimal_post(
+        product_info, affiliate_url, erid, ad_label_template, ad_label_no_erid
+    )
+    title = short_title(str(product_info.get("title") or ""))
+    price = _money(product_info.get("price"))
+    return GeneratedContent(
+        post_text=post_text,
+        video_script={
+            "source": "minimal",
+            "duration_sec": 20,
+            "hook_0_2s": f"{title} — дешевле, чем на WB/Ozon",
+            "on_screen_points": [
+                {"time": "02-07s", "screen_text": title[:36], "voiceover": "Коротко о товаре"},
+                {"time": "07-13s", "screen_text": f"ЯМ {price}" if price else "Цена", "voiceover": "Показываем цену"},
+                {"time": "13-19s", "screen_text": "Партнёрская ссылка", "voiceover": "Ссылка в посте"},
+            ],
+            "cta_plate": "Ссылка и разбор в Telegram-канале в шапке",
+            "voiceover_cta": "Полный разбор и ссылка уже в нашем Telegram-канале в шапке.",
+        },
+        raw_json={"source": "minimal", "style": "minimal_card", "regenerate": regenerate},
+    )

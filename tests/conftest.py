@@ -48,6 +48,15 @@ def make_config(**overrides: Any) -> Config:
         "daily_digest_hour": 21,
         "timezone": "Europe/Moscow",
         "db_path": "/tmp/yanmarket_tests.db",
+        "marketplace_sources": "wildberries,ozon,yandex_market,compare",
+        "min_real_discount_pct": 15.0,
+        "min_rating": 4.0,
+        "min_reviews": 10,
+        "require_price_check": False,
+        "compare_per_source_limit": 5,
+        "price_check_timeout": 60.0,
+        "post_style": "minimal",
+        "default_promo_code": "",
     }
     defaults.update(overrides)
     return Config(**defaults)

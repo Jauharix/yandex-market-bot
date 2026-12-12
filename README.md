@@ -101,6 +101,29 @@ docker compose logs -f
   (`erid`/`clid`/`utm`/`ref` или короткий `/cc/`), не ведёт на Яндекс Маркет либо отсутствует в тексте поста.
   Статус `blocked_no_affiliate`, админу уходит алерт с причиной и кнопкой «Ввести партнёрскую ссылку».
 - Тесты: `docker compose run --rm --no-deps --entrypoint pytest yanmarket-bot -q`.
+- Живая проверка цен без публикаций: `docker compose run --rm --no-deps --entrypoint python yanmarket-bot tools/probe_prices.py`.
+
+---
+
+## Поиск выгодных товаров (ru-marketplace-mcp)
+
+Интеграция in-process через уже установленный `httpx`: в образе зафиксирован
+`ru-marketplace-mcp==3.0.1` (Python 3.12), отдельный MCP-сервер/контейнер не нужен.
+`MARKETPLACE_SOURCES=wildberries,ozon,yandex_market,compare` ограничивает источники строгими четырьмя.
+
+- `/find <запрос>` вызывает `compare_prices` (ЯМ/WB/Ozon) и `compare_verify_offer`; из ответа
+  берутся обычные цены (не Wallet/Карта/Пэй), рейтинг, число оценок и фото товара.
+- Публикация и очередь разрешены только при `price_check_status=verified`, выгоде
+  `>= MIN_REAL_DISCOUNT_PCT` (по умолчанию 15%), рейтинге `>= MIN_RATING` и `>= MIN_REVIEWS` оценок.
+  Частичное сравнение (`complete=false`, заблокированный источник) выгодой **не считается**.
+- Шаблон по умолчанию `POST_STYLE=minimal`: фото, короткое название, рейтинг/оценки, одна строка
+  «ЯМ: … (WB: … · Ozon: …)» или «Старая > Новая», копируемый промокод,
+  партнёрская ссылка `market.yandex.ru/cc/...` (проверяется `check_monetization`) и erid.
+  Классические 4 шаблона остаются через `POST_STYLE=classic`.
+- Опциональные read-only API коннектора (для обхода антибота датацентра):
+  `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY`, `YANDEX_MARKET_API_KEY`.
+  Альтернатива — Chrome CDP sidecar (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`), см. `docs/CDP_SETUP.md`
+  в клоне репозитория. Ключи читаются из окружения процесса, в отчёты и логи не попадают.
 
 ---
 

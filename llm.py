@@ -709,8 +709,19 @@ def build_template_content(
     ad_label_template: str,
     ad_label_no_erid: str,
     regenerate: bool = False,
+    style: str = "minimal",
 ) -> GeneratedContent:
-    """Черновик + минимальный видео-сценарий из 3 сцен, когда LLM недоступна."""
+    """Шаблон по умолчанию — минималистичная карточка (POST_STYLE=minimal).
+
+    Классические 4 шаблона остаются доступны через POST_STYLE=classic.
+    """
+    if style != "classic":
+        from postcard import build_minimal_content
+
+        return build_minimal_content(
+            product_info, affiliate_url, erid,
+            ad_label_template, ad_label_no_erid, regenerate,
+        )
     title = str(product_info.get("title") or "").strip()
     price = str(product_info.get("price") or "").strip()
     post_text = build_template_post(
@@ -755,5 +766,6 @@ async def generate_or_template(
     except LLMError:
         return build_template_content(
             product_info, affiliate_url, erid,
-            config.ad_label_template, config.ad_label_no_erid, regenerate,
+            config.ad_label_template, config.ad_label_no_erid,
+            regenerate, style=config.post_style,
         ), True

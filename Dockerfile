@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+# ru-marketplace-mcp требует Python >=3.12; остальные зависимости совместимы
+FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

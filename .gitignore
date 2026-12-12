@@ -11,6 +11,8 @@ __pycache__/
 *.session
 *.log
 data/
+# Клон open-source репозитория для аудита (не коммитим третьи исходники)
+vendor/
 *.db
 *.db-wal
 *.db-shm

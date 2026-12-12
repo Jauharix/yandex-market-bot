@@ -33,6 +33,14 @@ ALLOWED_POST_FIELDS = frozenset(
         "retry_count",
         "next_attempt_at",
         "blocked_reason",
+        "price_check_status",
+        "wb_price",
+        "ozon_price",
+        "verified_discount_pct",
+        "rating",
+        "reviews_count",
+        "promo_code",
+        "photo_url",
     }
 )
 
@@ -59,6 +67,14 @@ _MIGRATION_COLUMNS = (
     ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ("next_attempt_at", "TEXT"),
     ("blocked_reason", "TEXT DEFAULT ''"),
+    ("price_check_status", "TEXT DEFAULT ''"),
+    ("wb_price", "TEXT DEFAULT ''"),
+    ("ozon_price", "TEXT DEFAULT ''"),
+    ("verified_discount_pct", "REAL DEFAULT 0"),
+    ("rating", "TEXT DEFAULT ''"),
+    ("reviews_count", "INTEGER DEFAULT 0"),
+    ("promo_code", "TEXT DEFAULT ''"),
+    ("photo_url", "TEXT DEFAULT ''"),
 )
 
 
@@ -114,6 +130,14 @@ class Database:
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     next_attempt_at TEXT,
                     blocked_reason TEXT DEFAULT '',
+                    price_check_status TEXT DEFAULT '',
+                    wb_price TEXT DEFAULT '',
+                    ozon_price TEXT DEFAULT '',
+                    verified_discount_pct REAL DEFAULT 0,
+                    rating TEXT DEFAULT '',
+                    reviews_count INTEGER DEFAULT 0,
+                    promo_code TEXT DEFAULT '',
+                    photo_url TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -243,7 +267,8 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT id, title, price, status, created_at, published_at, scheduled_at,
-                       affiliate_url, retry_count, next_attempt_at, blocked_reason
+                       affiliate_url, retry_count, next_attempt_at, blocked_reason,
+                       price_check_status, verified_discount_pct, wb_price, ozon_price
                 FROM posts
                 ORDER BY id DESC
                 LIMIT ?

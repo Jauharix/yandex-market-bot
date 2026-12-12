@@ -137,21 +137,23 @@ async def block_unmonetized(
     *,
     notify: Any = None,
     reply_markup: Any = None,
+    **kwargs: Any,
 ) -> None:
     """Отменяет публикацию, помечает пост и шлёт алерт админу с причиной."""
     from alerts import notify_admin
 
     send = notify or notify_admin
     post_id = int(post["id"])
-    db.update_post(post_id, status=BLOCKED_STATUS, blocked_reason=reason)
-    logger.warning("Публикация #%s заблокирована: %s", post_id, reason)
+    status = kwargs.get("status", BLOCKED_STATUS)
+    db.update_post(post_id, status=status, blocked_reason=reason)
+    logger.warning("Публикация #%s заблокирована (%s): %s", post_id, status, reason)
     await send(
         bot,
         config,
         f"🚫 <b>Публикация поста #{post_id} заблокирована</b>\n"
         f"Причина: {html.escape(reason)}\n"
-        "Пост не ушёл в канал: партнёрская комиссия защищена. "
-        "Введите готовую партнёрскую ссылку из кабинета Дистрибуции.",
+        "Пост не ушёл в канал: партнёрская комиссия и выгода цены защищены. "
+        "Введите готовую партнёрскую ссылку из кабинета Дистрибуции и повторите проверку цен.",
         alert=True,
         reply_markup=reply_markup,
     )
