@@ -120,10 +120,12 @@ docker compose logs -f
   «ЯМ: … (WB: … · Ozon: …)» или «Старая > Новая», копируемый промокод,
   партнёрская ссылка `market.yandex.ru/cc/...` (проверяется `check_monetization`) и erid.
   Классические 4 шаблона остаются через `POST_STYLE=classic`.
-- Опциональные read-only API коннектора (для обхода антибота датацентра):
-  `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY`, `YANDEX_MARKET_API_KEY`.
-  Альтернатива — Chrome CDP sidecar (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`), см. `docs/CDP_SETUP.md`
-  в клоне репозитория. Ключи читаются из окружения процесса, в отчёты и логи не попадают.
+- Опциональные read-only API коннектора — это **кабинетные API продавца** (только свои карточки/цены),
+  а не публичный поиск по всему маркетплейсу: `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY`,
+  `YANDEX_MARKET_API_KEY`. В режиме `auto` `wb_search`/`ozon_search` остаются на публичном web/CDP,
+  поэтому сравнение цен конкурентов требует Chrome CDP sidecar (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`)
+  или российского резидентного прокси (`OZON_PROXY`/`HTTPS_PROXY`), см. `docs/CDP_SETUP.md` в клоне.
+  Ключи читаются из окружения процесса, в отчёты и логи не попадают.
 
 ---
 

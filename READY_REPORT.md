@@ -47,7 +47,7 @@
 
 1. `.env`: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`; для `/cc/`-ссылок — `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID`/`YANDEX_CLID`.
 2. LLM: `LLM_BASE_URL` + `LLM_API_KEY` (OpenCode Go), иначе шаблонные карточки.
-3. Для WB/Ozon: opt-in read-only ключи `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` (или Chrome CDP sidecar), иначе `REQUIRE_PRICE_CHECK=true` честно блокирует публикации.
+3. Для WB/Ozon: **нужен Chrome CDP sidecar** (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`) или российский резидентный прокси; opt-in ключи `WB_API_KEY`/`OZON_CLIENT_ID`/`OZON_API_KEY` дают только кабинет продавца (свои карточки), а не публичный поиск конкурентов. Без разблокировки `REQUIRE_PRICE_CHECK=true` честно блокирует публикации.
 4. Исходящий HTTPS к Telegram, Маркету, API коннектора; бот-админ в канале; `./data` под SQLite.
 5. `docker compose up -d` после «ОК».
 
@@ -55,12 +55,12 @@
 
 - **Б-1**: пустые 3 ключа `.env` → `ValueError` при старте (намеренный gate).
 - **Б-4**: без партнёрской `/cc/`-ссылки пост не публикуется (`blocked_no_affiliate` + алерт).
-- **Б-5 (главный, новый)**: WB и Ozon блокируют датацентр (`HTTP 403` у WB, `transport_down` у Ozon) без Chrome CDP или официальных API-ключей. `compare_prices` отвечает `complete=false`, поэтому новые проверки не пропускают ни один товар — **канал не запустится «в один клик» без разблокировки WB/Ozon**.
+- **Б-5 (главный, новый)**: WB и Ozon блокируют датацентр (`HTTP 403` у WB, `transport_down` у Ozon) без Chrome CDP или резидентного прокси. Официальные API-ключи (`WB_API_KEY`/`OZON_*`) — кабинет продавца, в `auto` публичный поиск они не включают. `compare_prices` отвечает `complete=false`, поэтому новые проверки не пропускают ни один товар.
 - **Р-1..Р-4**: `restart: unless-stopped`, APScheduler стартует сразу, диапазоны версий, `/digest`/`/queue`/`/history` показывают статусы.
 
 ## 8. План на утро
 
-1. Вставить ключи из разд. 10.6 (и при необходимости поднять Chrome CDP).
+1. Вставить обязательные ключи из разд. 10.6 и поднять Chrome CDP sidecar (или резидентный прокси) — без этого WB/Ozon останутся заблокированными.
 2. `docker compose run --rm --no-deps --entrypoint python yanmarket-bot tools/probe_prices.py` — убедиться, что `complete: True` по всем 3 площадкам.
 3. «ОК» → `docker compose up -d` → `/find <запрос>` → предпросмотр → публикация.
 4. Только после отдельного «ОК» — прод/LIVE и реальные публикации.
@@ -113,7 +113,7 @@
 
 - Предварительные прямые прогоны `compare_prices` (3 запроса) дали по 5 офферов ЯМ с реальными ценами: наушники 574 ₽, миска 263 ₽, набор специй 549 ₽ — **поиск по Яндекс Маркету работает без банов**.
 - **WB**: `HTTP 403` с IP датацентра → `wb_search.dom_fallback` требует Chrome CDP на `127.0.0.1:9222`, который не запущен. **Ozon**: `Tier-1 (curl_cffi) blocked AND Tier-2 (CDP) unreachable` (curl_cffi 0.17.1 установлен — не помогло). `compare_verify_offer` для карточек ЯМ в ряде случаев даёт `yandex_card: upstream HTTP 302` — верификация опциональна и обработана.
-- Сделанные попытки обхода: `uv sync` (успех), `pip install ru-marketplace-mcp` (успех), `curl-cffi` (не помог), запрос `compare_verify_offer` (302). Официальные API-ключи и Chrome CDP требуют действий администратора — это и есть **Б-5**. Никаких «сопоставимых» цен WB/Ozon не выдумывалось: гейт честно блокирует публикацию.
+- Сделанные попытки: `uv sync` (успех), `pip install ru-marketplace-mcp` (успех), `curl-cffi` (не помог), `compare_verify_offer` (302), `WB_API_MODE=official`/`OZON_API_MODE=official` (без ключей `auth_missing`; с ключами дал бы только каталог своего кабинета). Официальные API — кабинет продавца, **не** публичный поиск конкурентов, поэтому реально нужен Chrome CDP sidecar или резидентный прокси. Никаких «сопоставимых» цен WB/Ozon не выдумывалось: гейт честно блокирует публикацию.
 
 ### 10.5 Тесты и сборка
 
@@ -124,6 +124,6 @@
 
 Обязательные для старта: `BOT_TOKEN`, `ADMIN_TELEGRAM_ID`, `CHANNEL_ID`.
 Для `/cc/`-ссылок (иначе guard блокирует публикацию): `YANDEX_API_TOKEN` + `YANDEX_PLACE_ID` (или `YANDEX_CLID`); `YANDEX_DEFAULT_ERID` при необходимости.
-Для LLM-генерации (не обязательно — карточки по шаблону): `LLM_BASE_URL`, `LLM_API_KEY`; `LLM_MODEL` уже `hy4-flash`, `LLM_PROVIDER=auto`.
-**Для разблокировки WB/Ozon (снимает Б-5)**: `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` (opt-in read-only API коннектора); опционально `YANDEX_MARKET_API_KEY`. Альтернатива — Chrome CDP sidecar с `CHROME_CDP_HOST`/`CHROME_CDP_PORT` (без ключей). Также `DEFAULT_PROMO_CODE`, если есть промокод.
+Для LLM-генерации (не обязательно — карточки по шаблону): `LLM_BASE_URL`, `LLM_API_KEY`; `LLM_MODEL` уже `hy4-flash`, `LLM_PROVIDER=auto`. Опционально `DEFAULT_PROMO_CODE`, если есть промокод.
+**Для сравнения цен конкурентов (снимает Б-5)**: Chrome CDP sidecar (`CHROME_CDP_HOST`/`CHROME_CDP_PORT`, порт 9222) или российский резидентный прокси (`OZON_PROXY`/`HTTPS_PROXY`). Opt-in кабинетные ключи `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY` и `YANDEX_MARKET_API_KEY` дают только свои карточки/цены и в `auto` публичный поиск не включают (проверено: `WB_API_MODE=official` без ключей → `auth_missing`).
 Уже заданы и менять не нужно: `MARKETPLACE_SOURCES`, `MIN_REAL_DISCOUNT_PCT`, `MIN_RATING`, `MIN_REVIEWS`, `REQUIRE_PRICE_CHECK`, `POST_STYLE`, `PRICE_CHECK_TIMEOUT`, `COMPARE_PER_SOURCE_LIMIT`, `DB_PATH`, `TIMEZONE`.
