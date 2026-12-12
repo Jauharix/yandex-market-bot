@@ -45,6 +45,7 @@ from market_research import (
     PRICE_CHECK_VERIFIED,
     compare_candidate,
     evaluate_price_gate,
+    fetch_yandex_candidate,
     find_deals,
 )
 from monetization import (
@@ -54,7 +55,7 @@ from monetization import (
     has_partner_marker,
     replace_affiliate_url,
 )
-from postcard import build_minimal_content
+from postcard import attach_partner_link, build_minimal_content
 from publishing import publish_post
 from scraper import scrape_product
 from yandex_affiliate import (
@@ -187,6 +188,12 @@ def build_preview_keyboard(post_id: int) -> InlineKeyboardMarkup:
                     text="🖼 Фото",
                     callback_data=f"photo:{post_id}",
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔗 Партнёрская ссылка (/cc/)",
+                    callback_data=f"link:{post_id}",
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -538,6 +545,7 @@ def create_router(
             "/history — последние 10 товаров в базе\n"
             "/digest — сводка по постам и партнёрским ссылкам\n"
             "/find &lt;запрос&gt; — реальное сравнение цен ЯМ/WB/Ozon и карточка находки\n"
+            "🔗 «Партнёрская ссылка (/cc/)» — кнопка в предпросмотре, чтобы вставить свою реферальную ссылку\n"
             "/cancel — сбросить текущий ввод",
             parse_mode="HTML",
         )
@@ -601,7 +609,22 @@ def create_router(
             "(Яндекс Маркет / Wildberries / Ozon)...",
             parse_mode="HTML",
         )
-        check = await compare_candidate(query, config)
+        check = await fetch_yandex_candidate(query, config)
+        # Никаких черновиков-заглушек: без реальной цены/названия ЯМ честно сообщаем о неудаче
+        if not (check.ym_price and check.title):
+            await wait_msg.edit_text(
+                f"⚠️ <b>«{html.escape(query)}»: данных Яндекс Маркета сейчас нет</b>\n"
+                f"Причина: {html.escape(check.reason)}\n"
+                "Черновик не создан. Попробуйте позже или другой запрос / пришлите ссылку на товар.",
+                parse_mode="HTML",
+            )
+            await notify_admin(
+                message.bot,
+                config,
+                f"⚠️ /find «{html.escape(query)}»: нет данных ЯМ, черновик не создан",
+                alert=True,
+            )
+            return
         # При REQUIRE_PRICE_CHECK=false карточка формируется и при заблокированных WB/Ozon
         if not check.ok and config.require_price_check:
             outcomes = ", ".join(f"{k}: {v}" for k, v in sorted(check.outcomes.items()))
@@ -869,8 +892,10 @@ def create_router(
         await state.set_state(PostFlow.wait_fix_link)
         await state.update_data(fix_post_id=post_id)
         await callback.message.answer(
-            f"🔗 Пришлите готовую партнёрскую ссылку для поста #{post_id} "
-            "(с <code>erid</code>/<code>clid</code>/<code>utm</code> или короткую <code>/cc/</code>).",
+            f"🔗 Пришлите готовую реферальную ссылку для поста #{post_id}: "
+            "<code>market.yandex.ru/cc/...</code> или ссылку из реферальной программы "
+            "(с <code>erid</code>/<code>clid</code>/<code>utm</code>).\n"
+            "Работает и без YANDEX_PLACE_ID/YANDEX_CLID. Для отмены — /cancel.",
             parse_mode="HTML",
         )
 
@@ -896,9 +921,13 @@ def create_router(
             )
             return
 
-        old_url = str(post.get("affiliate_url") or post.get("original_url") or "")
+        old_url = str(post.get("affiliate_url") or "")
         erid = extract_erid_from_url(new_url) or str(post.get("erid") or "") or config.yandex_default_erid
-        new_text = replace_affiliate_url(str(post.get("post_text") or ""), old_url, new_url)
+        if old_url:
+            new_text = replace_affiliate_url(str(post.get("post_text") or ""), old_url, new_url)
+        else:
+            # Ссылки ещё не было: аккуратно вставляем /cc/-ссылку вместо заглушки
+            new_text = attach_partner_link(str(post.get("post_text") or ""), new_url)
         old_label = build_ad_label(str(post.get("erid") or ""), config.ad_label_template, config.ad_label_no_erid)
         new_label = build_ad_label(erid, config.ad_label_template, config.ad_label_no_erid)
         if old_label != new_label:

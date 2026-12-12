@@ -32,6 +32,23 @@ def short_title(title: str, limit: int = 64) -> str:
     return f"{cut}…"
 
 
+def attach_partner_link(text: str, url: str) -> str:
+    """Вставляет /cc/-ссылку в карточку, где её ещё не было (без старой ссылки)."""
+    if not url:
+        return text
+    body = text or ""
+    safe = html.escape(url.strip(), quote=True)
+    link = f'<a href="{safe}">Смотреть на Яндекс Маркете →</a>'
+    lines = body.split("\n")
+    for index, line in enumerate(lines):
+        if line.strip() == "Яндекс Маркет":  # только строка-заглушка, не заголовок карточки
+            lines[index] = link
+            return "\n".join(lines)
+    if "<a href=" in body:
+        return body
+    return f"{body}\n{link}"
+
+
 def build_minimal_post(
     product_info: dict[str, Any],
     affiliate_url: str,

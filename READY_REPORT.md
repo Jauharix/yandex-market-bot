@@ -159,5 +159,20 @@
 - Тесты: **102 passed** (13 файлов), в т.ч. `tests/test_warmup_flow.py` (5) и 4 новых теста футера в `test_postcard.py`.
 - `docker compose build` → успех; `docker compose up -d --force-recreate` → контейнер пересоздан, `Up`, `restarts=0`; логи: APScheduler, `Scheduler started`, `Бот запущен … Start polling`, `Run polling for bot @YandexMarketPart_bot` — скан на `Traceback|CRITICAL|Exception|[ERROR]` → **0**; `data/yanmarket.db`: `integrity_check=ok`, постов 0, публикаций не было.
 
+---
+
+## 13. Исправление /find: реальные данные ЯМ и ручная /cc/-ссылка
+
+**Причина инцидента** (по логам работающего контейнера, 16:12 UTC): `compare_prices` за один вызов вернул `offers: 0, ok_sources: 0, failed: 3` — Яндекс Маркет ответил `HTTP 302 Moved temporarily`, WB/Ozon `blocked`. Поскольку `REQUIRE_PRICE_CHECK=false` разрешал карточку и при частичных данных, `/find` создал черновик #1 с пустыми полями: «Цена в карточке», «Яндекс Маркет», «Цена: —».
+
+**Исправления**
+- `market_research.fetch_yandex_candidate()` (используется `/find`): `compare_prices` → при отсутствии цены/названия ЯМ фолбэк на прямой `yandex_connector.server.yandex_search` → `_ym_check_from_search()` собирает реальные `title`, `price_rub`, `rating`, `rating_count`, `image`, `url`, `product_id`, `sku_id`, `price_old_rub`. Если compare дал цену, но без фото — `_enrich_from_search()` добирает фото/рейтинг по `product_id`/названию.
+- `bot.cmd_find`: при отсутствии реальных цены и названия **черновик не создаётся**, админ получает честное сообщение с причиной и алерт. Данные ЯМ теперь подставляются в `build_minimal_content` и `check.as_post_fields()`.
+- Ручная ссылка: кнопка `🔗 Партнёрская ссылка (/cc/)` (`link:<id>`) добавлена в `build_preview_keyboard` для каждого предпросмотра. `msg_fix_link` при пустом `affiliate_url` вызывает новый `postcard.attach_partner_link()`, который заменяет только строку-заглушку (не портит заголовок), обновляет `erid` и возвращает предпросмотр; `state` сбрасывается, `/cancel` всегда доступен. Принимаются `market.yandex.ru/cc/...` и ссылки реферальной программы с `erid`/`clid`/`utm` — без `YANDEX_PLACE_ID`/`YANDEX_CLID`. Guard `check_monetization` по-прежнему требует партнёрский маркер.
+- Тесты: **108 passed** (14 файлов), новые `tests/test_find_flow.py` (6): фолбэк на yandex_search с реальными полями, приоритет compare, отказ без данных, обогащение фото, замена строки-заглушки ссылкой, наличие кнопки в клавиатуре.
+- Живая проверка на сервере (одноразовый контейнер, без публикаций): `fetch_yandex_candidate("наушники беспроводные")` → `574 ₽`, рейтинг `4.7`, `927 оценок`, настоящее название, URL; карточка `<b>…наушники…</b> / ⭐ 4.7 · 927 оценок / ЯМ: 574 ₽ / <a href="…/cc/…">…</a>` без футера. WB/Ozon по-прежнему `blocked`, `complete=false`.
+- `docker compose build` → успех, `docker compose up -d --force-recreate` → `Up`, `restarts=0`, лог чист (`Traceback|CRITICAL|Exception|[ERROR]` → 0), `pragma integrity_check = ok`. Старый черновик #1 с заглушками оставлен в БД без удаления (нет «ОК» на удаление); он не пройдёт guard и не уйдёт в канал.
+
+
 
 

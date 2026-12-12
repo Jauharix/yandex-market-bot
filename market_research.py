@@ -269,3 +269,111 @@ async def find_deals(
             continue
         checks.append(await compare_candidate(query.strip(), config, compare_fn=compare_fn, verify_fn=verify_fn))
     return [c for c in checks if c.ok]
+
+
+def _ym_check_from_search(result: Any, query: str, config: Config) -> PriceCheck:
+    """Собирает карточку ЯМ из прямого yandex_search (фолбэк при сбое compare_prices)."""
+    items = list(_get(result, "items", []) or [])
+    candidates = []
+    for item in items:
+        price = _as_float(_get(item, "price_rub"))
+        title = str(_get(item, "title", "") or "").strip()
+        if price and title:
+            candidates.append((price, item))
+    check = PriceCheck(
+        query=query,
+        complete=False,
+        sources_ok=["yandex_market"],
+        outcomes={"wildberries": "blocked", "ozon": "blocked", "yandex_market": "ok"},
+    )
+    check.promo_code = config.default_promo_code
+    check.erid = config.yandex_default_erid
+    if not candidates:
+        check.reason = "Яндекс Маркет не вернул товары с ценой и названием"
+        return check
+    price, item = min(candidates, key=lambda pair: pair[0])
+    check.ym_price = price
+    check.title = str(_get(item, "title", "") or "")
+    check.rating = _as_float(_get(item, "rating"))
+    count = _get(item, "rating_count")
+    check.rating_count = int(count) if isinstance(count, (int, float)) else None
+    check.image_url = str(_get(item, "image", "") or "")
+    check.url = str(_get(item, "url", "") or "")
+    check.product_id = str(_get(item, "product_id", "") or "")
+    check.variant_id = str(_get(item, "sku_id", "") or "")
+    old = _as_float(_get(item, "price_old_rub"))
+    check.old_price = old if old and old > price else None
+    check.ok, check.reason = evaluate(check, config)
+    return check
+
+
+def _enrich_from_search(check: PriceCheck, result: Any) -> PriceCheck:
+    """Добирает фото/рейтинг из прямого yandex_search, если compare_prices их не отдал."""
+    best = None
+    for item in list(_get(result, "items", []) or []):
+        pid = str(_get(item, "product_id", "") or "")
+        title = str(_get(item, "title", "") or "")
+        if check.product_id and pid == check.product_id:
+            best = item
+            break
+        if check.title and (title == check.title or title[:40] == check.title[:40]):
+            best = item
+            break
+    if best is None:
+        return check
+    if not check.image_url:
+        check.image_url = str(_get(best, "image", "") or "")
+    if check.rating is None:
+        check.rating = _as_float(_get(best, "rating"))
+    if check.rating_count is None:
+        count = _get(best, "rating_count")
+        check.rating_count = int(count) if isinstance(count, (int, float)) else None
+    if not check.url:
+        check.url = str(_get(best, "url", "") or "")
+    return check
+
+
+async def fetch_yandex_candidate(
+    query: str,
+    config: Config,
+    *,
+    compare_fn: CompareFn | None = None,
+    verify_fn: VerifyFn | None = None,
+    search_fn: CompareFn | None = None,
+) -> PriceCheck:
+    """Данные товара ЯМ для карточки: compare_prices, а при его сбое — прямой yandex_search.
+
+    Используется /find: даже при заблокированных WB/Ozon нужны реальные цена/рейтинг/фото ЯМ.
+    """
+    check = await compare_candidate(query, config, compare_fn=compare_fn, verify_fn=verify_fn)
+    if check.ym_price and check.title and check.image_url:
+        return check
+    need_fallback = not (check.ym_price and check.title)
+
+    logger.info("Добираем данные ЯМ через прямой yandex_search для %s", query)
+    if search_fn is None:
+        try:
+            from yandex_connector.server import yandex_search as _yandex_search
+        except ImportError as exc:
+            check.reason = f"{check.reason}; yandex_search недоступен: {exc}"
+            return check
+        search_fn = _yandex_search
+    try:
+        raw = await asyncio.wait_for(
+            search_fn(query, limit=config.compare_per_source_limit),
+            timeout=config.price_check_timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 — сетевой сбой не должен создавать черновик-заглушку
+        logger.warning("yandex_search(%s) недоступен: %s", query, exc)
+        check.reason = f"{check.reason}; yandex_search: {str(exc)[:140]}"
+        return check
+
+    fresh = _ym_check_from_search(raw, query, config)
+    if need_fallback:
+        if not (fresh.ym_price and fresh.title):
+            check.reason = f"{check.reason}; {fresh.reason}"
+            return check
+        return fresh
+    # compare_prices дал цену/название, но без фото — обогащаем из поисковой выдачи
+    _enrich_from_search(check, raw)
+    return check
