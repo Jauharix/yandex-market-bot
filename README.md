@@ -139,6 +139,14 @@ docker compose logs -f
   по `product_id` из редиректа и/или подсказке-запросу в сообщении. **В пост всегда вставляется
   исходная ссылка пользователя**, `original_url` = каноническая карточка (для дедупа и кнопки
   «Открыть товар на ЯМ» в служебной шапке предпросмотра). `YANDEX_PLACE_ID`/`YANDEX_CLID` не нужны.
+- **Ручной фолбэк при капче**: если `/cc/` не отдал данные, бот просит одним сообщением
+  `Название / Цена / Рейтинг / Фото / Ссылка` (или фото вложением) и собирает готовый пост
+  через `manual_card.parse_manual_card()` + `manual_fsm_data()` **без парсинга страницы маркета**;
+  `/cc/`-ссылка остаётся пользовательской, guard `check_monetization` сохраняется. `/cancel` отменяет ввод.
+- **T4**: `tools/probe_official_api.py` проверяет официальные API/MCP-инструменты без HTML-скрейпинга.
+  `YANDEX_MARKET_API_MODE=official` + `YANDEX_MARKET_API_KEY` даёт только каталог своего бизнеса
+  (`api.partner.market.yandex.ru` → `offer-mappings`); без ключей — `auth_missing`, а публичный
+  `yandex_search`/`compare_prices` в `auto` всё равно работает через SSR HTML (`ssr.parse_search`).
 - Опциональные read-only API коннектора — это **кабинетные API продавца** (только свои карточки/цены),
   а не публичный поиск по всему маркетплейсу: `WB_API_KEY`, `OZON_CLIENT_ID`, `OZON_API_KEY`,
   `YANDEX_MARKET_API_KEY`. В режиме `auto` `wb_search`/`ozon_search` остаются на публичном web/CDP,

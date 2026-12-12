@@ -40,6 +40,7 @@ from llm import (
     generate_or_template,
     strip_html_tags,
 )
+from manual_card import manual_fsm_data, parse_manual_card
 from market_research import (
     PRICE_CHECK_BLOCKED,
     PRICE_CHECK_VERIFIED,
@@ -85,6 +86,7 @@ class PostFlow(StatesGroup):
     wait_photo = State()
     wait_replace_photo = State()
     wait_fix_link = State()
+    wait_manual_card = State()
 
 
 class AdminOnlyMiddleware(BaseMiddleware):
@@ -1095,16 +1097,27 @@ def create_router(
         product = await resolve_partner_link(partner_url, config, query_hint=note)
         await wait_msg.delete()
         if not product.ok:
-            await message.answer(
-                f"⚠️ Не удалось прочитать товар по ссылке: {html.escape(product.reason)}\n"
-                "Попробуйте позже или пришлите обычную ссылку на карточку ЯМ.",
-                parse_mode="HTML",
-            )
             await notify_admin(
                 message.bot,
                 config,
-                f"⚠️ /cc/-ссылка: не удалось получить данные товара ({html.escape(product.reason)})",
+                f"⚠️ /cc/-ссылка: антибот/капча, данные товара не получены "
+                f"({html.escape(product.reason)}). Переключён ручной ввод карточки.",
                 alert=True,
+            )
+            await state.clear()
+            await state.set_state(PostFlow.wait_manual_card)
+            await state.update_data(manual_partner_url=partner_url, user_note=note)
+            await message.answer(
+                f"⚠️ Не удалось прочитать карточку: {html.escape(product.reason)}\n\n"
+                "<b>Пришлите данные одним сообщением</b> (можно с прикреплённым фото):\n"
+                "<code>Название: Беспроводные TWS наушники\n"
+                "Цена: 574 ₽\n"
+                "Рейтинг: 4.7 · 927 оценок\n"
+                "Фото: https://.../photo.jpg\n"
+                "Ссылка: https://market.yandex.ru/cc/ABC123</code>\n\n"
+                "Соберу готовый пост без парсинга страницы, /cc/-ссылка останется вашей. "
+                "Отмена — /cancel.",
+                parse_mode="HTML",
             )
             return
 
@@ -1133,6 +1146,30 @@ def create_router(
                 reply_markup=kb,
             )
             return
+        await finalize_and_preview(message, state)
+
+    # --- Ручной фолбэк при капче на /cc/-ссылке ---
+
+    @router.message(PostFlow.wait_manual_card)
+    async def msg_manual_card(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        default_link = str(data.get("manual_partner_url") or "")
+        note = str(data.get("user_note") or "")
+        text = (message.text or message.caption or "").strip()
+        card = parse_manual_card(text, default_partner_url=default_link)
+        if message.photo:
+            # Прикреплённое фото надёжнее URL: Telegram file_id
+            card.photo_url = message.photo[-1].file_id
+        if not card.ok:
+            await message.answer(
+                "⚠️ Не хватает данных: " + html.escape(", ".join(card.errors)) + "\n"
+                "Пришлите одним сообщением <code>Название: …\nЦена: … ₽\n"
+                "Фото: … (или приложите картинку)\nСсылка: …/cc/…</code>. Отмена — /cancel.",
+                parse_mode="HTML",
+            )
+            return
+        await state.clear()
+        await state.update_data(**manual_fsm_data(card, config, note))
         await finalize_and_preview(message, state)
 
     # --- Входящее сообщение со ссылкой от админа ---
