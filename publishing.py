@@ -31,7 +31,10 @@ async def publish_post(
 
     send = notify or notify_admin
     post_id = int(post["id"])
-    ok, reason = check_monetization(post, config.ad_label_template, config.ad_label_no_erid)
+    ok, reason = check_monetization(
+        post, config.ad_label_template, config.ad_label_no_erid,
+        require_ad_label=config.show_ad_footer,
+    )
     if not ok:
         await block_unmonetized(bot, db, config, post, reason, notify=send, reply_markup=reply_markup)
         return BLOCKED_STATUS

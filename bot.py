@@ -602,7 +602,8 @@ def create_router(
             parse_mode="HTML",
         )
         check = await compare_candidate(query, config)
-        if not check.ok:
+        # При REQUIRE_PRICE_CHECK=false карточка формируется и при заблокированных WB/Ozon
+        if not check.ok and config.require_price_check:
             outcomes = ", ".join(f"{k}: {v}" for k, v in sorted(check.outcomes.items()))
             text = (
                 f"⛔ <b>«{html.escape(query)}» не прошёл отбор</b>\n"
@@ -644,8 +645,12 @@ def create_router(
         content = build_minimal_content(
             product_info, affiliate_url, erid,
             config.ad_label_template, config.ad_label_no_erid,
+            show_ad_footer=config.show_ad_footer,
         )
         fields = check.as_post_fields()
+        if not check.ok:
+            fields["price_check_status"] = ""
+            fields["blocked_reason"] = ""
         fields.update(
             {
                 "normalized_key": normalize_market_url(check.url) or f"find:{query.lower()}",
@@ -663,12 +668,12 @@ def create_router(
         await wait_msg.delete()
         if post:
             await send_admin_preview(message.bot, config.admin_telegram_id, post)
-            await notify_admin(
-                message.bot,
-                config,
-                f"✅ Находка #{post_id}: выгода {check.discount_pct:.1f}% "
-                f"(ЯМ {check.ym_price:.0f} ₽ против лучшей {check.best_competitor_price:.0f} ₽)",
-            )
+            summary = f"✅ Находка #{post_id}: ЯМ {check.ym_price:.0f} ₽" if check.ym_price else f"✅ Находка #{post_id}"
+            if check.discount_pct > 0 and check.best_competitor_price:
+                summary += f", выгода {check.discount_pct:.1f}%"
+            if not check.complete:
+                summary += " (WB/Ozon недоступны, сравнение частичное)"
+            await notify_admin(message.bot, config, summary)
 
     @router.callback_query(PostFlow.confirm_duplicate, F.data == "dup:continue")
     async def cb_dup_continue(callback: CallbackQuery, state: FSMContext) -> None:
@@ -1100,7 +1105,10 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
     for post in due_posts:
         post_id = int(post["id"])
 
-        ok, reason = check_monetization(post, config.ad_label_template, config.ad_label_no_erid)
+        ok, reason = check_monetization(
+            post, config.ad_label_template, config.ad_label_no_erid,
+            require_ad_label=config.show_ad_footer,
+        )
         if not ok:
             await block_unmonetized(bot, db, config, post, reason, notify=send)
             continue

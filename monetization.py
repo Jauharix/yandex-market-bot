@@ -85,6 +85,8 @@ def check_monetization(
     post: dict[str, Any],
     ad_label_template: str = "",
     ad_label_no_erid: str = "",
+    *,
+    require_ad_label: bool = True,
 ) -> tuple[bool, str]:
     """Возвращает (можно_публиковать, причина_отказа)."""
     affiliate_url = str(post.get("affiliate_url") or "").strip()
@@ -101,7 +103,9 @@ def check_monetization(
         return False, "в партнёрской ссылке нет маркера (erid/clid/utm/ref или короткий /cc/ домен)"
     if not link_in_text(post_text, affiliate_url):
         return False, "партнёрская ссылка отсутствует в тексте поста"
-    if not ad_label_in_text(post_text, str(post.get("erid") or ""), ad_label_template, ad_label_no_erid):
+    if require_ad_label and not ad_label_in_text(
+        post_text, str(post.get("erid") or ""), ad_label_template, ad_label_no_erid
+    ):
         return False, "в посте отсутствует маркировка рекламы (erid / AD_LABEL_*)"
     return True, ""
 
@@ -110,8 +114,13 @@ def is_monetized(
     post: dict[str, Any],
     ad_label_template: str = "",
     ad_label_no_erid: str = "",
+    *,
+    require_ad_label: bool = True,
 ) -> bool:
-    return check_monetization(post, ad_label_template, ad_label_no_erid)[0]
+    return check_monetization(
+        post, ad_label_template, ad_label_no_erid,
+        require_ad_label=require_ad_label,
+    )[0]
 
 
 def replace_affiliate_url(text: str, old_url: str, new_url: str) -> str:

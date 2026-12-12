@@ -17,7 +17,9 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     _base_env(monkeypatch)
     for key in ("LLM_PROVIDER", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_TIMEOUT",
                 "LLM_JSON_MODE", "LLM_ENABLE_FALLBACK", "API_RETRY_ATTEMPTS",
-                "API_RETRY_BACKOFF_SECONDS", "QUEUE_RETRY_DELAYS_MINUTES", "DAILY_DIGEST_HOUR"):
+                "API_RETRY_BACKOFF_SECONDS", "QUEUE_RETRY_DELAYS_MINUTES", "DAILY_DIGEST_HOUR",
+                "MARKETPLACE_SOURCES", "MIN_REAL_DISCOUNT_PCT", "MIN_RATING", "MIN_REVIEWS",
+                "REQUIRE_PRICE_CHECK", "POST_STYLE", "SHOW_AD_FOOTER"):
         monkeypatch.delenv(key, raising=False)
     cfg = load_config()
     assert cfg.llm_provider == "auto"
@@ -33,6 +35,7 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     assert cfg.min_real_discount_pct == 15.0
     assert cfg.require_price_check is True
     assert cfg.post_style == "minimal"
+    assert cfg.show_ad_footer is False
 
 
 def test_load_config_openai_compat_keys(monkeypatch) -> None:

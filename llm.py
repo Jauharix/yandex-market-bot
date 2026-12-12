@@ -710,6 +710,7 @@ def build_template_content(
     ad_label_no_erid: str,
     regenerate: bool = False,
     style: str = "minimal",
+    show_ad_footer: bool = True,
 ) -> GeneratedContent:
     """Шаблон по умолчанию — минималистичная карточка (POST_STYLE=minimal).
 
@@ -721,6 +722,7 @@ def build_template_content(
         return build_minimal_content(
             product_info, affiliate_url, erid,
             ad_label_template, ad_label_no_erid, regenerate,
+            show_ad_footer=show_ad_footer,
         )
     title = str(product_info.get("title") or "").strip()
     price = str(product_info.get("price") or "").strip()
@@ -768,4 +770,5 @@ async def generate_or_template(
             product_info, affiliate_url, erid,
             config.ad_label_template, config.ad_label_no_erid,
             regenerate, style=config.post_style,
+            show_ad_footer=config.show_ad_footer,
         ), True

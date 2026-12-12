@@ -62,6 +62,7 @@ class Config:
     price_check_timeout: float
     post_style: str
     default_promo_code: str
+    show_ad_footer: bool
 
     @property
     def resolved_llm_model(self) -> str:
@@ -191,4 +192,5 @@ def load_config() -> Config:
         price_check_timeout=_env_float("PRICE_CHECK_TIMEOUT", 60.0, 5.0),
         post_style=_env("POST_STYLE", "minimal").lower(),
         default_promo_code=_env("DEFAULT_PROMO_CODE"),
+        show_ad_footer=_env_bool("SHOW_AD_FOOTER", False),
     )

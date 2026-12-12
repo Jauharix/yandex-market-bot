@@ -54,6 +54,7 @@ async def main() -> None:
             "EXAMPLEERID",
             cfg.ad_label_template,
             cfg.ad_label_no_erid,
+            show_ad_footer=cfg.show_ad_footer,
         )
         print("card:\n" + card)
 

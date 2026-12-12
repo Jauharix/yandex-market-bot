@@ -147,4 +147,17 @@
 - Текущие ограничения после старта: `YANDEX_API_TOKEN` задан, но `YANDEX_PLACE_ID`/`YANDEX_CLID` пусты → `is_configured=False`, партнёрские `/cc/`-ссылки автоматически не генерируются (ручной ввод); `LLM_BASE_URL`/`LLM_API_KEY` пусты и Ollama на хосте отсутствует → карточки по минималистичному шаблону; `check_monetization` по-прежнему блокирует «голые» ссылки; `WARMUP_MODE` в коде не реализован и ни на что не влияет.
 - **Gate status: «ОК» получено и запуск выполнен**, прод-контейнер работает. Дальнейшие публикации в канал — по отдельным действиям администратора.
 
+---
+
+## 12. SHOW_AD_FOOTER и прогрев-режим (последняя доработка)
+
+- `config.py`: `show_ad_footer: bool` из `SHOW_AD_FOOTER`, **по умолчанию `false`**. `.env`/`.env.example`: `SHOW_AD_FOOTER=false`.
+- `postcard.build_minimal_post(..., show_ad_footer=...)`: при `false` футер `<i>Реклама / ИНН / erid: …</i>` не добавляется — остаются фото (`photo_ref`), короткое название, `⭐ рейтинг · N оценок`, строка цены/сравнения, копируемый промокод и `<a href="https://market.yandex.ru/cc/...">`. При `true` компактная пометка возвращается.
+- `llm.build_template_content` / `generate_or_template` пробрасывают `config.show_ad_footer`; `/find` и `tools/probe_prices.py` тоже используют настройку.
+- `monetization.check_monetization(..., require_ad_label=...)`: при `SHOW_AD_FOOTER=false` guard **не требует** пометки в тексте, но по-прежнему требует непустую `/cc/`-ссылку с партнёрским маркером и её наличие в тексте (`publishing.publish_post`, `process_scheduled_queue`, `is_monetized`).
+- `REQUIRE_PRICE_CHECK=false`: карточка собирается по цене Яндекс Маркета даже при пустых/заблокированных WB/Ozon; `/find` больше не отказывает при `complete=false`, а создаёт черновик с `price_check_status=""` и честной пометкой «WB/Ozon недоступны, сравнение частичное» в алерте. Если цены конкурентов пришли — строка `ЯМ: … (WB: … · Ozon: …)`; иначе `ЯМ: …` или `Старая > Новая`.
+- Тесты: **102 passed** (13 файлов), в т.ч. `tests/test_warmup_flow.py` (5) и 4 новых теста футера в `test_postcard.py`.
+- `docker compose build` → успех; `docker compose up -d --force-recreate` → контейнер пересоздан, `Up`, `restarts=0`; логи: APScheduler, `Scheduler started`, `Бот запущен … Start polling`, `Run polling for bot @YandexMarketPart_bot` — скан на `Traceback|CRITICAL|Exception|[ERROR]` → **0**; `data/yanmarket.db`: `integrity_check=ok`, постов 0, публикаций не было.
+
+
 

@@ -39,9 +39,13 @@ def build_minimal_post(
     ad_label_template: str,
     ad_label_no_erid: str,
     *,
+    show_ad_footer: bool = True,
     max_visible_chars: int = 900,
 ) -> str:
-    """HTML-пост: 4–5 коротких строк, без ИИ-штампов, ≤900 видимых символов."""
+    """HTML-пост: короткие строки, без ИИ-штампов, ≤900 видимых символов.
+
+    При show_ad_footer=False футер «Реклама / ИНН / erid» не добавляется.
+    """
     title = short_title(str(product_info.get("short_title") or product_info.get("title") or ""))
     ym_price = _money(product_info.get("price"))
     wb_price = _money(product_info.get("wb_price"))
@@ -86,7 +90,9 @@ def build_minimal_post(
     if promo_line:
         blocks.append(promo_line)
     blocks.append(link_line)
-    blocks.append(f"<i>{html.escape(label)}</i>")
+    if show_ad_footer:
+        label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
+        blocks.append(f"<i>{html.escape(label)}</i>")
     text = "\n".join(blocks)
 
     # Жёсткий лимит: режем только название, ссылку и маркировку не трогаем
@@ -105,10 +111,12 @@ def build_minimal_content(
     ad_label_template: str,
     ad_label_no_erid: str,
     regenerate: bool = False,
+    show_ad_footer: bool = True,
 ) -> GeneratedContent:
     """Возвращает GeneratedContent для пайплайна generate_or_template()."""
     post_text = build_minimal_post(
-        product_info, affiliate_url, erid, ad_label_template, ad_label_no_erid
+        product_info, affiliate_url, erid, ad_label_template, ad_label_no_erid,
+        show_ad_footer=show_ad_footer,
     )
     title = short_title(str(product_info.get("title") or ""))
     price = _money(product_info.get("price"))

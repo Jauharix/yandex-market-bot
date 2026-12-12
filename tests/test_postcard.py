@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 
 from llm import build_template_content, generate_or_template, strip_html_tags
@@ -100,3 +101,55 @@ async def test_generate_or_template_falls_back_to_minimal_card() -> None:
     assert content.raw_json["source"] == "minimal"
     assert "ЯМ: 600 ₽" in content.post_text
     assert PARTNER_URL not in content.post_text  # используется именно /cc/-ссылка
+
+
+def test_footer_hidden_by_show_ad_footer_false() -> None:
+    cfg = make_config(show_ad_footer=False)
+    text = build_minimal_post(
+        _info(), CC_URL, "TESTERID", cfg.ad_label_template, cfg.ad_label_no_erid,
+        show_ad_footer=False,
+    )
+    assert "Реклама" not in text
+    assert "ИНН" not in text and "erid:" not in text
+    assert "⭐ 4.8" in text
+    assert "ЯМ: 600 ₽ (WB: 1 190 ₽ · Ozon: 1 050 ₽)" in text
+    assert html.escape(CC_URL, quote=True) in text
+    assert "<code>SALE15</code>" in text
+    assert len(strip_html_tags(text).splitlines()) == 5
+
+
+def test_footer_returned_when_enabled() -> None:
+    cfg = make_config(show_ad_footer=True)
+    text = build_minimal_post(
+        _info(promo_code=""), CC_URL, "TESTERID", cfg.ad_label_template, cfg.ad_label_no_erid,
+        show_ad_footer=True,
+    )
+    assert "Реклама." in text and "erid: TESTERID" in text
+    assert len(strip_html_tags(text).splitlines()) == 5
+
+
+def test_generate_or_template_respects_show_ad_footer() -> None:
+    from llm import LLMClient
+
+    cfg = make_config(
+        show_ad_footer=False, llm_base_url="", llm_api_key="",
+        ollama_url="", ollama_model="",
+    )
+    content, used = asyncio.run(generate_or_template(LLMClient(cfg), cfg, _info(), CC_URL, "TESTERID"))
+    assert used is True
+    assert "Реклама" not in content.post_text
+    assert "ЯМ: 600 ₽" in content.post_text
+    assert html.escape(CC_URL, quote=True) in content.post_text
+
+
+def test_partial_comparison_still_yields_ym_price_only_line() -> None:
+    cfg = make_config(show_ad_footer=False)
+    info = _info(wb_price=None, ozon_price=None, promo_code="", rating=None, reviews_count=0)
+    text = build_minimal_post(
+        info, CC_URL, "TESTERID", cfg.ad_label_template, cfg.ad_label_no_erid,
+        show_ad_footer=False,
+    )
+    assert "ЯМ: 600 ₽" in text
+    assert "WB:" not in text and "Ozon:" not in text
+    assert "Реклама" not in text
+    assert html.escape(CC_URL, quote=True) in text

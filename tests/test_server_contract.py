@@ -67,6 +67,7 @@ def test_marketplace_sources_strict_and_pinned_mcp() -> None:
     assert line.split("=", 1)[1] == "wildberries,ozon,yandex_market,compare"
     requirements = (ROOT / "requirements.txt").read_text()
     assert "ru-marketplace-mcp==3.0.1" in requirements
+    assert "SHOW_AD_FOOTER=false" in example
     assert "python:3.12-slim" in (ROOT / "Dockerfile").read_text()
     assert "vendor/" in (ROOT / ".dockerignore").read_text()
     gitignore = ROOT / ".gitignore"

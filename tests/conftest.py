@@ -57,6 +57,7 @@ def make_config(**overrides: Any) -> Config:
         "price_check_timeout": 60.0,
         "post_style": "minimal",
         "default_promo_code": "",
+        "show_ad_footer": True,  # в тестах по умолчанию футер включён для совместимости guard-тестов
     }
     defaults.update(overrides)
     return Config(**defaults)
