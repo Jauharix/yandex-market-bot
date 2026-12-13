@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import httpx
+from outbound_http import async_client
 
 from config import Config
 
@@ -419,7 +420,7 @@ class OpenAICompatClient:
         self.backoff = config.api_retry_backoff
         self.ad_label_template = config.ad_label_template
         self.ad_label_no_erid = config.ad_label_no_erid
-        self.client_factory = client_factory or httpx.AsyncClient
+        self.client_factory = client_factory or async_client
 
     @property
     def is_configured(self) -> bool:
@@ -492,7 +493,7 @@ class OllamaClient:
         self.backoff = config.api_retry_backoff
         self.ad_label_template = config.ad_label_template
         self.ad_label_no_erid = config.ad_label_no_erid
-        self.client_factory = client_factory or httpx.AsyncClient
+        self.client_factory = client_factory or async_client
 
     @property
     def is_configured(self) -> bool:

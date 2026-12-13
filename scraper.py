@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from outbound_http import async_client
 
 
 CAPTCHA_MARKERS = (
@@ -129,7 +130,7 @@ def _extract_from_json_ld(page_html: str) -> dict[str, str]:
 async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
     """Пробует извлечь OpenGraph / JSON-LD из страницы товара без обхода антибота."""
     try:
-        async with httpx.AsyncClient(
+        async with async_client(
             timeout=timeout, follow_redirects=True, headers=HEADERS
         ) as client:
             resp = await client.get(url.strip())

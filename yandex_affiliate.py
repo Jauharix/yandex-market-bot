@@ -9,6 +9,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+from outbound_http import async_client
 
 from config import Config
 from monetization import has_partner_marker
@@ -258,7 +259,7 @@ class YandexAffiliateClient:
         self.is_use_discount = config.yandex_is_use_discount
         self.retries = config.api_retry_attempts
         self.backoff = config.api_retry_backoff
-        self.client_factory = client_factory or httpx.AsyncClient
+        self.client_factory = client_factory or async_client
 
     @property
     def is_configured(self) -> bool:

@@ -64,6 +64,9 @@ class Config:
     default_promo_code: str
     show_ad_footer: bool
 
+    # Опциональный выходной SOCKS5-прокси (обратный туннель с ПК админа); пусто = без прокси
+    outbound_proxy: str = ""
+
     @property
     def resolved_llm_model(self) -> str:
         # Модель по умолчанию для OpenAI-совместимого API (OpenCode Go) — hy4-flash.
@@ -193,4 +196,5 @@ def load_config() -> Config:
         post_style=_env("POST_STYLE", "minimal").lower(),
         default_promo_code=_env("DEFAULT_PROMO_CODE"),
         show_ad_footer=_env_bool("SHOW_AD_FOOTER", False),
+        outbound_proxy=_env("OUTBOUND_PROXY"),
     )

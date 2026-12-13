@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import httpx
+from outbound_http import async_client
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
@@ -243,7 +244,7 @@ async def send_post_content(
             logger.warning("Не удалось отправить фото напрямую (%s): %s", clean_photo[:80], exc)
             if clean_photo.startswith("http"):
                 try:
-                    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                    async with async_client(timeout=15.0, follow_redirects=True) as client:
                         img_resp = await client.get(clean_photo)
                     if img_resp.status_code == 200 and img_resp.content:
                         file_obj = BufferedInputFile(img_resp.content, filename="product.jpg")
