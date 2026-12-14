@@ -1,34 +1,46 @@
-"""Автопоиск ходовых скидок на базе ru-marketplace-mcp (read-only) и сравнение с WB/Ozon.
+"""Автопоиск ходовых скидок на базе ru-marketplace-mcp (read-only), Affiliate API и сравнения с WB.
 
 Конвейер минимизирует трафик OUTBOUND_PROXY:
-1. За один цикл берётся ограниченное число поисковых запросов (DEAL_QUERIES_PER_RUN).
-2. Кандидаты из yandex_search сначала фильтруются локально (рейтинг, отзывы, скидка, цена)
-   и проверяются в SQLite-дедупликации (seen_products за DEDUP_DAYS дней).
-3. Только прошедшие отбор кандидаты уходят в сравнение с Wildberries и Ozon
-   (с graceful fallback при недоступности Ozon) и опционально в compare_price_history.
+1. За один цикл берётся ограниченное число поисковых запросов (DEAL_QUERIES_PER_RUN) и максимум 1 товар на запрос.
+2. Переиспользуются cookies внутри цикла yandex_search (меньше 302-редиректов).
+3. Кандидаты из yandex_search фильтруются локально (цена, рейтинг, отзывы, скидка) и через SQLite seen_products.
+4. Далее обогащаются через Affiliate API v3 (короткая /cc/-ссылка, реальные price/discount/promise/stock/productPhoto)
+   и сравниваются только с Wildberries (как внутренний фильтр и подсказка для админа).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
+
+import httpx
 
 from config import Config
 from db import Database
 from market_research import _as_float, _get, best_offer
 from scraper import is_stub_title
-from yandex_affiliate import normalize_market_url
+from yandex_affiliate import YandexAffiliateClient, normalize_market_url
 
 logger = logging.getLogger("yanmarket_bot.deal_finder")
 
 SearchFn = Callable[..., Awaitable[Any]]
 CompareFn = Callable[..., Awaitable[Any]]
 HistoryFn = Callable[..., Awaitable[Any]]
+
+_STOP_WORDS = frozenset(
+    {
+        "для", "с", "и", "в", "на", "по", "от", "до", "под", "без", "из", "со",
+        "цвета", "цвет", "черный", "чёрный", "белый", "серый", "синий", "красный",
+        "новый", "оригинал", "ростест", "eac", "global", "ru",
+    }
+)
 
 
 @dataclass
@@ -38,6 +50,8 @@ class DealCandidate:
     title: str = ""
     brand: str = ""
     url: str = ""
+    affiliate_url: str = ""
+    erid: str = ""
     price: float = 0.0
     old_price: float | None = None
     discount_pct: float = 0.0
@@ -47,6 +61,11 @@ class DealCandidate:
     images: list[str] = field(default_factory=list)
     wb_price: float | None = None
     ozon_price: float | None = None
+    promise: str = ""
+    promise_rub: float | None = None
+    stock_amount: str = ""
+    stock_count: int | None = None
+    potential_discount: str = ""
     price_history_ok: bool = True
     price_history_note: str = ""
     category: str = ""
@@ -68,6 +87,13 @@ class DealCandidate:
             "images": list(self.images[:2]),
             "verified_discount_pct": round(self.discount_pct, 1),
             "original_url": self.url,
+            "affiliate_url": self.affiliate_url,
+            "erid": self.erid,
+            "promise": self.promise,
+            "promise_rub": self.promise_rub,
+            "stock_amount": self.stock_amount,
+            "stock_count": self.stock_count,
+            "potential_discount": self.potential_discount,
             "normalized_key": self.normalized_key,
         }
 
@@ -120,7 +146,7 @@ def _extract_bought_text(item: Any) -> str:
     try:
         num = int(float(orders))
         if num > 0:
-            return f"Купили {num:,}+ раз".replace(",", " ")
+            return f"{num} купили"
     except (TypeError, ValueError):
         pass
     return ""
@@ -184,8 +210,32 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
     )
 
 
+def build_wb_compare_query(brand: str, title: str) -> str:
+    """Сокращает запрос для compare_prices до бренда + модели + 2–3 значимых слов."""
+    clean_brand = re.sub(r"[^\w\s-]", " ", (brand or "").strip())
+    clean_title = re.sub(r"[^\w\s-]", " ", (title or "").strip())
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for word in clean_brand.split():
+        low = word.lower()
+        if low not in seen:
+            seen.add(low)
+            tokens.append(word)
+    for word in clean_title.split():
+        low = word.lower()
+        if low in seen or low in _STOP_WORDS or len(low) < 2:
+            continue
+        seen.add(low)
+        tokens.append(word)
+        if len(tokens) >= 5:
+            break
+    return " ".join(tokens[:5])[:60] or (title or "")[:60]
+
+
 def filter_candidate(candidate: DealCandidate, config: Config) -> tuple[bool, str]:
     """Фильтр качества и реальности скидки без лишнего расхода трафика."""
+    if candidate.stock_count is not None and candidate.stock_count <= 0:
+        return False, "нет в наличии (stockAmount == 0)"
     if candidate.price < config.deal_min_price or candidate.price > config.deal_max_price:
         return False, f"цена {candidate.price:.0f} ₽ вне диапазона {config.deal_min_price}–{config.deal_max_price}"
     if candidate.rating < config.min_rating:
@@ -194,6 +244,14 @@ def filter_candidate(candidate: DealCandidate, config: Config) -> tuple[bool, st
         return False, f"отзывов {candidate.reviews_count} < {config.min_reviews}"
     if candidate.discount_pct < config.min_discount_pct:
         return False, f"скидка {candidate.discount_pct:.1f}% < {config.min_discount_pct:.0f}%"
+    max_disc = getattr(config, "max_discount_pct", 70.0)
+    if candidate.discount_pct > max_disc:
+        return False, f"нереалистичная скидка {candidate.discount_pct:.1f}% > {max_disc:.0f}%"
+    min_promise = getattr(config, "min_promise_rub", 50.0)
+    if candidate.promise_rub is not None and candidate.promise_rub < min_promise:
+        return False, f"вознаграждение {candidate.promise_rub:.0f} ₽ < {min_promise:.0f} ₽"
+    if candidate.wb_price is not None and candidate.wb_price < candidate.price:
+        return False, f"на WB дешевле ({candidate.wb_price:.0f} ₽ < {candidate.price:.0f} ₽)"
     if not candidate.price_history_ok:
         return False, candidate.price_history_note or "фейковая скидка по истории цен"
     return True, "ok"
@@ -222,10 +280,92 @@ def _evaluate_price_history(history_payload: Any, current_price: float) -> tuple
     if len(valid) >= 3:
         min_hist = min(valid)
         avg_hist = sum(valid) / len(valid)
-        # Если товар почти всегда стоил дешевле или столько же, скидка накручена
         if current_price > avg_hist * 1.05 and current_price > min_hist * 1.15:
             return False, f"текущая цена {current_price:.0f} ₽ выше истории ({avg_hist:.0f} ₽)"
     return True, ""
+
+
+def _is_short_cc_url(url: str) -> bool:
+    clean = (url or "").strip().lower()
+    return "/cc/" in clean or "ya.cc/" in clean or "yandex.cc/" in clean
+
+
+async def enrich_with_affiliate(
+    candidate: DealCandidate,
+    affiliate: YandexAffiliateClient | None,
+    config: Config,
+) -> tuple[DealCandidate, bool]:
+    """Генерирует короткую /cc/-ссылку через Affiliate API v3 и переносит все метаданные."""
+    if affiliate is None or not affiliate.is_configured:
+        return candidate, True
+
+    if not candidate.url:
+        return candidate, False
+
+    res, via_api = await affiliate.safe_create_link_full(candidate.url, erid=config.yandex_default_erid)
+    if not via_api or res is None or not _is_short_cc_url(res.short_url):
+        logger.info("Кандидат '%s' пропущен: Affiliate API не вернул короткую /cc/-ссылку", candidate.title[:50])
+        return candidate, False
+
+    candidate.affiliate_url = res.short_url
+    candidate.erid = res.erid or candidate.erid
+    if res.title and len(res.title) > len(candidate.title):
+        candidate.title = res.title
+    if res.product_photo:
+        merged = [res.product_photo]
+        for img in candidate.images:
+            if img and img != res.product_photo and img not in merged:
+                merged.append(img)
+        candidate.images = merged[:2]
+    if res.price_rub and res.price_rub > 0:
+        candidate.price = res.price_rub
+    if res.discount_pct and 0 < res.discount_pct < 95:
+        # Пересчитываем старую цену от реальных price и discount API, если поиск дал накрутку
+        candidate.discount_pct = round(res.discount_pct, 1)
+        candidate.old_price = float(round(candidate.price / (1.0 - candidate.discount_pct / 100.0)))
+    elif candidate.old_price and candidate.old_price > candidate.price:
+        candidate.discount_pct = round((candidate.old_price - candidate.price) / candidate.old_price * 100.0, 1)
+
+    if res.promise:
+        candidate.promise = res.promise
+    if res.promise_rub is not None:
+        candidate.promise_rub = res.promise_rub
+    if res.stock_amount:
+        candidate.stock_amount = res.stock_amount
+    if res.stock_count is not None:
+        candidate.stock_count = res.stock_count
+    if res.potential_discount:
+        candidate.potential_discount = res.potential_discount
+
+    return candidate, True
+
+
+@contextlib.contextmanager
+def _reuse_yandex_cookies() -> Iterator[None]:
+    """Переиспользует cookies в httpx-клиентах yandex_connector на время цикла (меньше 302)."""
+    try:
+        import yandex_connector.server as ys
+    except ImportError:
+        yield
+        return
+
+    original_build = getattr(ys, "build_client", None)
+    if original_build is None:
+        yield
+        return
+
+    jar = httpx.Cookies()
+
+    def build_with_cookies(**kwargs: Any) -> httpx.AsyncClient:
+        client = original_build(**kwargs)
+        client.cookies = jar
+        return client
+
+    ys.build_client = build_with_cookies
+    try:
+        yield
+    finally:
+        ys.build_client = original_build
 
 
 async def search_yandex_deals(
@@ -268,7 +408,7 @@ async def enrich_with_competitors(
     compare_fn: CompareFn | None = None,
     history_fn: HistoryFn | None = None,
 ) -> DealCandidate:
-    """Сверяет цену с WB (и Ozon с graceful fallback) и историей цен (если доступна)."""
+    """Сверяет цену с Wildberries (как внутренний фильтр) и историей цен (если доступна)."""
     if compare_fn is None:
         try:
             from compare_connector.server import compare_prices as _compare_prices
@@ -277,11 +417,12 @@ async def enrich_with_competitors(
             compare_fn = None
 
     if compare_fn is not None:
+        short_query = build_wb_compare_query(candidate.brand, candidate.title)
         try:
             raw_cmp = await asyncio.wait_for(
                 compare_fn(
-                    query=candidate.title[:80],
-                    sources=["wildberries", "ozon"],
+                    query=short_query,
+                    sources=["wildberries"],
                     per_source_limit=min(3, config.compare_per_source_limit),
                     in_stock_only=True,
                 ),
@@ -289,17 +430,12 @@ async def enrich_with_competitors(
             )
             offers = list(_get(raw_cmp, "offers", []) or [])
             wb = best_offer(offers, "wildberries")
-            ozon = best_offer(offers, "ozon")
             wb_p = _as_float(_get(wb, "price_rub")) if wb else None
-            ozon_p = _as_float(_get(ozon, "price_rub")) if ozon else None
-            if wb_p and wb_p > candidate.price:
+            if wb_p:
                 candidate.wb_price = wb_p
-            if ozon_p and ozon_p > candidate.price:
-                candidate.ozon_price = ozon_p
-        except Exception as exc:  # noqa: BLE001 — graceful fallback при блокировке Ozon/WB
-            logger.info("Сравнение WB/Ozon для '%s' пропущено (graceful fallback): %s", candidate.title[:40], exc)
+        except Exception as exc:  # noqa: BLE001 — тихий фолбэк при 403/блокировке WB
+            logger.debug("Сравнение WB для '%s' пропущено (тихий фолбэк): %s", short_query, exc)
 
-    # Проверка истории цен (опционально, если инструмент доступен в установленном MCP)
     if history_fn is None:
         try:
             from compare_connector import server as cmp_srv
@@ -331,11 +467,12 @@ async def find_best_deals(
     *,
     limit: int = 3,
     queries: list[str] | None = None,
+    affiliate: YandexAffiliateClient | None = None,
     search_fn: SearchFn | None = None,
     compare_fn: CompareFn | None = None,
     history_fn: HistoryFn | None = None,
 ) -> list[DealCandidate]:
-    """Подбирает 1–N лучших ходовых скидок с минимальным числом сетевых запросов."""
+    """Подбирает до `limit` ходовых скидок: максимум 1 товар на запрос, с фильтрами и Affiliate API."""
     if queries is not None:
         pairs = [("Ручной поиск", q.strip()) for q in queries if q and q.strip()]
     else:
@@ -344,34 +481,46 @@ async def find_best_deals(
         pairs = random.sample(all_pairs, sample_size) if len(all_pairs) > sample_size else all_pairs
 
     seen_in_run: set[str] = set()
-    pre_filtered: list[DealCandidate] = []
-
-    for cat_name, query in pairs:
-        items = await search_yandex_deals(query, config, category=cat_name, search_fn=search_fn)
-        for cand in items:
-            if cand.normalized_key in seen_in_run:
-                continue
-            if db.is_product_seen(cand.normalized_key, days=config.dedup_days):
-                continue
-            ok, _ = filter_candidate(cand, config)
-            if not ok:
-                continue
-            seen_in_run.add(cand.normalized_key)
-            pre_filtered.append(cand)
-
-    # Сортируем по размеру скидки и рейтингу до походов в WB/Ozon, чтобы экономить прокси-трафик
-    pre_filtered.sort(key=lambda c: (c.discount_pct, c.rating, c.reviews_count), reverse=True)
-    top_to_verify = pre_filtered[: max(limit * 2, limit)]
-
     verified: list[DealCandidate] = []
-    for cand in top_to_verify:
-        enriched = await enrich_with_competitors(
-            cand, config, compare_fn=compare_fn, history_fn=history_fn
-        )
-        ok, _ = filter_candidate(enriched, config)
-        if ok:
-            verified.append(enriched)
-        if len(verified) >= limit:
-            break
+
+    with _reuse_yandex_cookies():
+        for cat_name, query in pairs:
+            if len(verified) >= limit:
+                break
+
+            items = await search_yandex_deals(query, config, category=cat_name, search_fn=search_fn)
+            query_candidates: list[DealCandidate] = []
+            for cand in items:
+                if cand.normalized_key in seen_in_run:
+                    continue
+                if db.is_product_seen(cand.normalized_key, days=config.dedup_days):
+                    continue
+                ok_basic, _ = filter_candidate(cand, config)
+                if not ok_basic:
+                    continue
+                seen_in_run.add(cand.normalized_key)
+                query_candidates.append(cand)
+
+            query_candidates.sort(key=lambda c: (c.discount_pct, c.rating, c.reviews_count), reverse=True)
+
+            # На один поисковый запрос берём максимум 1 прошедшего все фильтры кандидата
+            for cand in query_candidates:
+                cand, has_link = await enrich_with_affiliate(cand, affiliate, config)
+                if not has_link:
+                    continue
+                ok_aff, _ = filter_candidate(cand, config)
+                if not ok_aff:
+                    continue
+
+                enriched = await enrich_with_competitors(
+                    cand, config, compare_fn=compare_fn, history_fn=history_fn
+                )
+                ok_final, reason = filter_candidate(enriched, config)
+                if not ok_final:
+                    logger.info("Кандидат '%s' отфильтрован: %s", enriched.title[:45], reason)
+                    continue
+
+                verified.append(enriched)
+                break
 
     return verified[:limit]

@@ -64,7 +64,7 @@ def test_compose_keeps_env_file_and_host_gateway() -> None:
 def test_marketplace_sources_strict_and_pinned_mcp() -> None:
     example = (ROOT / ".env.example").read_text()
     line = next(l for l in example.splitlines() if l.startswith("MARKETPLACE_SOURCES="))
-    assert line.split("=", 1)[1] == "wildberries,ozon,yandex_market,compare"
+    assert line.split("=", 1)[1] == "wildberries,yandex_market,compare"
     requirements = (ROOT / "requirements.txt").read_text()
     assert "ru-marketplace-mcp==3.0.1" in requirements
     assert "SHOW_AD_FOOTER=false" in example

@@ -140,41 +140,23 @@ def format_local_dt(iso_str: str | None, tz_name: str) -> str:
 
 
 def build_service_header(post: dict[str, Any]) -> str:
-    """Служебная шапка предпросмотра для админа (в канал не уходит)."""
-    price = post.get("price") or "—"
-    promise = post.get("promise") or "—"
-    stock = post.get("stock_amount") or "—"
-    discount = post.get("potential_discount") or ""
-
-    parts = [
-        f"Цена: <b>{html.escape(str(price))}</b>",
-        f"Вознаграждение (promise): <b>{html.escape(str(promise))}</b>",
-        f"Остаток: <b>{html.escape(str(stock))}</b>",
-    ]
-    if discount:
-        parts.append(f"Скидка: <b>{html.escape(str(discount))}</b>")
-
-    line1 = "📊 " + " | ".join(parts)
-    erid = post.get("erid") or "нет"
-    char_count = len(strip_html_tags(post.get("post_text") or ""))
-    line2 = f"🏷 erid: <code>{html.escape(str(erid))}</code> | Длина поста: {char_count}/900 симв."
-    try:
-        script = json.loads(post.get("video_script_json") or "{}")
-        if isinstance(script, dict) and script.get("source") in ("template", "minimal"):
-            line2 += " | ⚙️ карточка-шаблон"
-    except (ValueError, TypeError):
-        pass
-    try:
-        if float(post.get("verified_discount_pct") or 0) > 0:
-            line2 += f" | ✅ выгода {float(post['verified_discount_pct']):.0f}%"
-    except (ValueError, TypeError):
-        pass
+    """Компактная 1-строчная служебная шапка предпросмотра для админа (в канал не уходит)."""
+    parts: list[str] = []
+    promise = str(post.get("promise") or "").strip()
+    if promise:
+        parts.append(f"💰 {html.escape(promise)}")
+    stock = str(post.get("stock_amount") or "").strip()
+    if stock:
+        parts.append(f"Ост: {html.escape(stock)}")
+    wb_price = str(post.get("wb_price") or "").strip()
+    if wb_price:
+        wb_clean = wb_price if "₽" in wb_price else f"{wb_price} ₽"
+        parts.append(f"WB: {html.escape(wb_clean)}")
     original = str(post.get("original_url") or "").strip()
     if original.startswith("http"):
-        # Только в служебной шапке админского предпросмотра, НЕ в тексте поста
         safe_original = html.escape(original, quote=True)
-        line2 += f'\n🔗 <a href="{safe_original}">Открыть товар на ЯМ</a>'
-    return f"{line1}\n{line2}"
+        parts.append(f'<a href="{safe_original}">Открыть товар на ЯМ</a>')
+    return " · ".join(parts) if parts else "📋 Предпросмотр поста"
 
 
 def build_preview_keyboard(post_id: int) -> InlineKeyboardMarkup:
@@ -254,6 +236,11 @@ def is_within_post_window(
     return current_t >= start_t or current_t < end_t
 
 
+def _is_short_cc_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return "/cc/" in low or "ya.cc/" in low or "yandex.cc/" in low
+
+
 async def build_and_render_cozy_post(
     db: Database,
     config: Config,
@@ -268,22 +255,52 @@ async def build_and_render_cozy_post(
     verified_discount_pct: float = 0.0,
     user_note: str = "",
     status: str = "draft",
-) -> int:
-    """Собирает COZY-карточку (Pillow + минималистичный caption) и сохраняет в БД."""
+    require_photo: bool = False,
+    require_cc_link: bool = False,
+) -> int | None:
+    """Собирает COZY-карточку (Pillow + минималистичный caption) и сохраняет в БД.
+
+    Не теряет поля Affiliate API (shortUrl, productPhoto, title, price, discount, promise, stockAmount).
+    При require_photo=True / require_cc_link=True возвращает None, если нет фото или /cc/-ссылки.
+    """
     promo = str(product_info.get("promo_code") or "").strip() or _active_promo(db, config)
     info = dict(product_info)
     info["promo_code"] = promo
 
-    chosen_url = (affiliate_url or "").strip()
-    resolved_erid = (erid or config.yandex_default_erid).strip()
-    if not chosen_url and original_url.startswith("http"):
-        chosen_url, resolved_erid, _ = await affiliate.safe_create_link(original_url, erid=resolved_erid)
-    elif chosen_url and affiliate.is_configured and not (
-        "/cc/" in chosen_url and extract_erid_from_url(chosen_url)
-    ):
-        # Если пришла чужая /cc/-ссылка или обычная ссылка, а свой API настроен — перебиваем
-        if original_url.startswith("http") and chosen_url != original_url:
-            pass
+    chosen_url = (affiliate_url or info.get("affiliate_url") or "").strip()
+    resolved_erid = (erid or info.get("erid") or config.yandex_default_erid).strip()
+
+    image_urls = [str(u).strip() for u in (info.get("images") or []) if str(u).strip()]
+    if not image_urls and info.get("photo_url"):
+        image_urls = [str(info["photo_url"]).strip()]
+    if not image_urls and info.get("photo_ref") and str(info["photo_ref"]).startswith("http"):
+        image_urls = [str(info["photo_ref"]).strip()]
+
+    if not chosen_url and original_url.startswith("http") and affiliate.is_configured:
+        api_res, via_api = await affiliate.safe_create_link_full(original_url, erid=resolved_erid)
+        if via_api and api_res is not None:
+            chosen_url = api_res.short_url or api_res.best_url
+            resolved_erid = api_res.erid or resolved_erid
+            if api_res.title and len(api_res.title) > len(str(info.get("title") or "")):
+                info["title"] = api_res.title
+            if api_res.product_photo:
+                image_urls = [api_res.product_photo] + [u for u in image_urls if u != api_res.product_photo]
+            if api_res.price_rub and api_res.price_rub > 0:
+                info["price"] = int(round(api_res.price_rub))
+                if api_res.discount_pct and 0 < api_res.discount_pct < 95:
+                    info["old_price"] = int(round(api_res.price_rub / (1.0 - api_res.discount_pct / 100.0)))
+                    verified_discount_pct = round(api_res.discount_pct, 1)
+            if api_res.promise:
+                info["promise"] = api_res.promise
+            if api_res.stock_amount:
+                info["stock_amount"] = api_res.stock_amount
+            if api_res.potential_discount:
+                info["potential_discount"] = api_res.potential_discount
+
+    if require_cc_link and affiliate.is_configured and not _is_short_cc_url(chosen_url):
+        logger.warning("Пропуск '%s': Affiliate API не вернул короткую /cc/-ссылку", info.get("title", "")[:50])
+        return None
+
     if not chosen_url:
         chosen_url = original_url
 
@@ -297,20 +314,24 @@ async def build_and_render_cozy_post(
         show_erid=show_erid,
     )
 
-    image_urls = list(info.get("images") or [])
-    if not image_urls and info.get("photo_url"):
-        image_urls = [str(info["photo_url"])]
-    if not image_urls and info.get("photo_ref") and str(info["photo_ref"]).startswith("http"):
-        image_urls = [str(info["photo_ref"])]
-
+    direct_dl = getattr(config, "direct_image_download", True)
     photo_ref = str(info.get("photo_ref") or info.get("photo_url") or "")
-    try:
-        downloaded = await download_product_images(image_urls, max_images=2)
-        if downloaded or info.get("title"):
+    downloaded: list[bytes] = []
+    if image_urls:
+        downloaded = await download_product_images(image_urls[:2], max_images=2, direct=direct_dl)
+
+    if require_photo and not downloaded:
+        logger.warning("Пропуск '%s': не удалось скачать ни одного реального фото", info.get("title", "")[:50])
+        return None
+
+    if downloaded:
+        try:
             card_bytes = render_product_card(info, downloaded)
             photo_ref = save_card_image(card_bytes, output_dir=_cards_dir(config))
-    except Exception as exc:  # noqa: BLE001 — при сбое рендера не теряем пост
-        logger.warning("Не удалось отрендерить Pillow-карточку: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось отрендерить Pillow-карточку: %s", exc)
+            if require_photo:
+                return None
 
     post_id = db.create_post(
         {
@@ -319,9 +340,12 @@ async def build_and_render_cozy_post(
             "user_note": user_note,
             "title": str(info.get("title") or ""),
             "price": str(info.get("price") or ""),
+            "promise": str(info.get("promise") or ""),
+            "potential_discount": str(info.get("potential_discount") or ""),
+            "stock_amount": str(info.get("stock_amount") or ""),
             "description": str(info.get("description") or ""),
             "photo_ref": photo_ref,
-            "photo_url": str(info.get("photo_url") or (image_urls[0] if image_urls else "")),
+            "photo_url": image_urls[0] if image_urls else str(info.get("photo_url") or ""),
             "affiliate_url": chosen_url,
             "affiliate_full_url": chosen_url,
             "erid": resolved_erid,
@@ -428,6 +452,9 @@ def create_router(
             "title": data.get("title", ""),
             "brand": data.get("brand", ""),
             "price": data.get("price", ""),
+            "promise": data.get("promise", ""),
+            "potential_discount": data.get("potential_discount", ""),
+            "stock_amount": data.get("stock_amount", ""),
             "wb_price": data.get("wb_price", ""),
             "ozon_price": data.get("ozon_price", ""),
             "old_price": data.get("old_price", ""),
@@ -456,6 +483,10 @@ def create_router(
             verified_discount_pct=float(data.get("verified_discount_pct", 0) or 0),
             user_note=data.get("user_note", ""),
         )
+        if not post_id:
+            await status_msg.delete()
+            await message.answer("⚠️ Не удалось собрать карточку товара.")
+            return
 
         post = db.get_post(post_id)
         try:
@@ -725,9 +756,9 @@ def create_router(
     @router.message(Command("find_now"))
     async def cmd_find_now(message: Message) -> None:
         wait_msg = await message.answer(
-            "🔎 Ищу 1–3 лучших скидки (рейтинг/отзывы/история цен + сравнение WB/Ozon)..."
+            "🔎 Ищу 1–3 лучших скидки (рейтинг/отзывы/история цен + сравнение WB)..."
         )
-        deals = await find_best_deals(config, db, limit=3)
+        deals = await find_best_deals(config, db, limit=3, affiliate=affiliate)
         try:
             await wait_msg.delete()
         except Exception:
@@ -739,6 +770,7 @@ def create_router(
             return
 
         promo = _active_promo(db, config)
+        sent_count = 0
         for deal in deals:
             post_id = await build_and_render_cozy_post(
                 db,
@@ -747,12 +779,23 @@ def create_router(
                 deal.as_post_info(promo_code=promo),
                 original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
                 normalized_key=deal.normalized_key,
+                affiliate_url=deal.affiliate_url,
+                erid=deal.erid,
                 price_check_status=PRICE_CHECK_VERIFIED,
                 verified_discount_pct=deal.discount_pct,
+                require_photo=True,
+                require_cc_link=affiliate.is_configured,
             )
+            if not post_id:
+                continue
             post = db.get_post(post_id)
             if post:
                 await send_admin_preview(message.bot, config.admin_telegram_id, post)
+                sent_count += 1
+        if sent_count == 0:
+            await message.answer(
+                "😔 Кандидаты отфильтрованы (не удалось получить реальное фото или /cc/-ссылку)."
+            )
 
     @router.message(Command("find"))
     async def cmd_find(message: Message) -> None:
@@ -799,31 +842,31 @@ def create_router(
 
         affiliate_url = ""
         erid = check.erid
+        api_res = None
         if affiliate.is_configured and check.url:
-            try:
-                link = await affiliate.create_link(check.url)
-                affiliate_url = link.best_url
-                erid = link.erid or erid
-            except AffiliateAPIError as exc:
-                await notify_admin(
-                    message.bot,
-                    config,
-                    f"⚠️ Не удалось получить партнёрскую ссылку для «{html.escape(query)}»: "
-                    f"<code>{html.escape(str(exc))}</code>",
-                    alert=True,
-                )
+            api_res, via_api = await affiliate.safe_create_link_full(check.url)
+            if via_api and api_res is not None:
+                affiliate_url = api_res.short_url or api_res.best_url
+                erid = api_res.erid or erid
+
+        image_list = [check.image_url] if check.image_url else []
+        if api_res and api_res.product_photo:
+            image_list = [api_res.product_photo] + [u for u in image_list if u != api_res.product_photo]
 
         product_info = {
-            "title": check.title,
-            "price": check.ym_price,
+            "title": (api_res.title if api_res and len(api_res.title) > len(check.title) else check.title),
+            "price": (api_res.price_rub if api_res and api_res.price_rub else check.ym_price),
             "wb_price": check.wb_price,
             "ozon_price": check.ozon_price,
             "old_price": check.old_price,
             "rating": check.rating or "",
             "reviews_count": check.rating_count or 0,
             "promo_code": check.promo_code or _active_promo(db, config),
-            "photo_url": check.image_url,
-            "images": [check.image_url] if check.image_url else [],
+            "photo_url": image_list[0] if image_list else "",
+            "images": image_list[:2],
+            "promise": api_res.promise if api_res else "",
+            "stock_amount": api_res.stock_amount if api_res else "",
+            "potential_discount": api_res.potential_discount if api_res else "",
         }
         fields_status = PRICE_CHECK_VERIFIED if check.ok else ""
         post_id = await build_and_render_cozy_post(
@@ -838,7 +881,7 @@ def create_router(
             price_check_status=fields_status,
             verified_discount_pct=round(check.discount_pct, 1),
         )
-        post = db.get_post(post_id)
+        post = db.get_post(post_id) if post_id else None
         await wait_msg.delete()
         if post:
             await send_admin_preview(message.bot, config.admin_telegram_id, post)
@@ -1504,7 +1547,10 @@ async def run_auto_deal_cycle(
         return 0
 
     finder = deals_fn or find_best_deals
-    deals = await finder(config, db, limit=1)
+    if deals_fn is None:
+        deals = await finder(config, db, limit=1, affiliate=affiliate)
+    else:
+        deals = await finder(config, db, limit=1)
     if not deals:
         return 0
 
@@ -1517,9 +1563,15 @@ async def run_auto_deal_cycle(
         deal.as_post_info(promo_code=promo),
         original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
         normalized_key=deal.normalized_key,
+        affiliate_url=deal.affiliate_url,
+        erid=deal.erid,
         price_check_status=PRICE_CHECK_VERIFIED,
         verified_discount_pct=deal.discount_pct,
+        require_photo=True,
+        require_cc_link=affiliate.is_configured,
     )
+    if not post_id:
+        return 0
     post = db.get_post(post_id)
     if not post:
         return 0

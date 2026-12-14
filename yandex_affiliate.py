@@ -33,6 +33,10 @@ class AffiliateResult:
     promise: str = ""
     potential_discount: str = ""
     stock_amount: str = ""
+    price_rub: float | None = None
+    discount_pct: float | None = None
+    promise_rub: float | None = None
+    stock_count: int | None = None
     raw_response: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -181,6 +185,32 @@ def _normalize_photo_url(value: Any) -> str:
     return url
 
 
+def _extract_numeric(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        for key in ("value", "amount", "percent", "pct"):
+            if value.get(key) is not None:
+                return _extract_numeric(value[key])
+        return None
+    text = re.sub(r"[^\d.,-]", "", str(value).replace("\u00a0", "").replace(" ", "").replace(",", "."))
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _extract_stock_count(value: Any) -> int | None:
+    num = _extract_numeric(value)
+    if num is None:
+        return None
+    return max(0, int(round(num)))
+
+
 def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> AffiliateResult:
     """Разбирает JSON-ответ метода v3/affiliate/partner/link/create."""
     if not isinstance(payload, dict):
@@ -211,7 +241,11 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
         result.get("promise") if result.get("promise") is not None else link.get("promise")
     )
     raw_discount = (
-        result.get("potential_discount")
+        result.get("discount")
+        if result.get("discount") is not None
+        else link.get("discount")
+        if link.get("discount") is not None
+        else result.get("potential_discount")
         if result.get("potential_discount") is not None
         else result.get("potentialDiscount")
         if result.get("potentialDiscount") is not None
@@ -231,6 +265,19 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
         or fallback_erid.strip()
     )
 
+    price_rub = _extract_numeric(raw_price)
+    promise_rub = _extract_numeric(raw_promise)
+    discount_pct = _extract_numeric(raw_discount)
+    stock_count = _extract_stock_count(raw_stock)
+
+    # Поле discount в Affiliate API v3 обычно приходит как % (если > 0 и <= 99) либо формат денег для potentialDiscount
+    formatted_discount = ""
+    if raw_discount is not None and raw_discount != "":
+        if (result.get("discount") is not None or link.get("discount") is not None) and discount_pct is not None and discount_pct <= 99:
+            formatted_discount = f"{int(round(discount_pct))}%"
+        else:
+            formatted_discount = _format_money(raw_discount)
+
     return AffiliateResult(
         short_url=short_url,
         full_url=full_url,
@@ -239,8 +286,12 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
         product_photo=product_photo,
         price=_format_money(raw_price),
         promise=_format_money(raw_promise),
-        potential_discount=_format_money(raw_discount),
+        potential_discount=formatted_discount,
         stock_amount=_format_stock(raw_stock),
+        price_rub=price_rub if price_rub and price_rub > 0 else None,
+        discount_pct=discount_pct if discount_pct and discount_pct > 0 else None,
+        promise_rub=promise_rub if promise_rub is not None and promise_rub >= 0 else None,
+        stock_count=stock_count,
         raw_response=payload,
     )
 
@@ -262,7 +313,13 @@ class YandexAffiliateClient:
         self.is_use_discount = config.yandex_is_use_discount
         self.retries = config.api_retry_attempts
         self.backoff = config.api_retry_backoff
-        self.client_factory = client_factory or async_client
+        if client_factory is not None:
+            self.client_factory = client_factory
+        elif getattr(config, "direct_image_download", True):
+            # Affiliate API Яндекс Маркета отвечает с VPS напрямую — не тратим трафик ASocks
+            self.client_factory = httpx.AsyncClient
+        else:
+            self.client_factory = async_client
 
     @property
     def is_configured(self) -> bool:
@@ -344,12 +401,24 @@ class YandexAffiliateClient:
             raise AffiliateAPIError("API вернул ссылку без партнёрского маркера (0% комиссии)")
         return result
 
-    async def safe_create_link(self, url: str, erid: str = "") -> tuple[str, str, bool]:
-        """Безопасный фолбэк генерации реферальной ссылки: (url, erid, generated_via_api).
+    async def safe_create_link_full(self, url: str, erid: str = "") -> tuple[AffiliateResult | None, bool]:
+        """Безопасный вызов Affiliate API с сохранением всех полей ответа (photo, price, discount, promise, stock)."""
+        clean = (url or "").strip()
+        if not clean or not self.is_configured:
+            if not self.is_configured:
+                logger.warning(
+                    "YANDEX_API_TOKEN или YANDEX_CLID/YANDEX_PLACE_ID не заданы — оставляем исходную ссылку без падения"
+                )
+            return None, False
+        try:
+            res = await self.create_link(clean, erid=erid)
+            return res, True
+        except AffiliateAPIError as exc:
+            logger.warning("Фолбэк партнёрской ссылки (API недоступен: %s) -> %s", exc, clean)
+            return None, False
 
-        Если API-ключ не задан, ссылка уже содержит партнёрский маркер (/cc/) или API
-        ответил ошибкой — не падает, пишет понятный лог и возвращает исходную ссылку.
-        """
+    async def safe_create_link(self, url: str, erid: str = "") -> tuple[str, str, bool]:
+        """Безопасный фолбэк генерации реферальной ссылки: (url, erid, generated_via_api)."""
         clean = (url or "").strip()
         if not clean:
             return "", "", False
@@ -361,15 +430,7 @@ class YandexAffiliateClient:
             logger.info("Используем готовую /cc/-ссылку (API партнёрки не настроен): %s", clean)
             return clean, extract_erid_from_url(clean) or erid, False
 
-        if not self.is_configured:
-            logger.warning(
-                "YANDEX_API_TOKEN или YANDEX_CLID/YANDEX_PLACE_ID не заданы — оставляем исходную ссылку без падения"
-            )
-            return clean, extract_erid_from_url(clean) or erid, False
-
-        try:
-            res = await self.create_link(clean, erid=erid)
+        res, via_api = await self.safe_create_link_full(clean, erid=erid)
+        if via_api and res is not None:
             return res.best_url, res.erid or erid, True
-        except AffiliateAPIError as exc:
-            logger.warning("Фолбэк партнёрской ссылки (API недоступен: %s) -> %s", exc, clean)
-            return clean, extract_erid_from_url(clean) or erid, False
+        return clean, extract_erid_from_url(clean) or erid, False

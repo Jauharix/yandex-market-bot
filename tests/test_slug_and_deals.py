@@ -1,24 +1,34 @@
-"""Тесты парсинга slug вместо 'Яндекс Маркет', deal_finder, дедупликации и safe_create_link."""
+"""Тесты парсинга slug, Affiliate API v3 полей, фильтров (stock/promise/WB/1-per-query), дедупликации и превью."""
 
 from __future__ import annotations
 
+import io
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
+from PIL import Image
 
-from bot import is_within_post_window
+from bot import build_and_render_cozy_post, build_service_header, is_within_post_window
 from deal_finder import (
     DealCandidate,
+    build_wb_compare_query,
+    enrich_with_affiliate,
     enrich_with_competitors,
     filter_candidate,
     find_best_deals,
 )
-from llm import LLMClient, generate_or_template
+from llm import LLMClient, OpenAICompatClient, generate_or_template
 from partner_link import extract_slug_query, resolve_partner_link
 from scraper import ScrapedProduct, is_stub_title
 from tests.conftest import make_config
-from yandex_affiliate import YandexAffiliateClient
+from yandex_affiliate import YandexAffiliateClient, parse_link_response
+
+
+def _png_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 300), (200, 50, 50)).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def test_extract_slug_query_transliterates_and_never_returns_stub() -> None:
@@ -28,11 +38,37 @@ def test_extract_slug_query_transliterates_and_never_returns_stub() -> None:
     assert is_stub_title("Яндекс.Маркет") is True
 
 
+def test_parse_link_response_preserves_all_affiliate_v3_fields() -> None:
+    payload = {
+        "result": {
+            "link": {
+                "shortUrl": "https://market.yandex.ru/cc/XYZ99",
+                "url": "https://market.yandex.ru/product--ssd/777?clid=555",
+                "title": "Твердотельный накопитель Samsung 980 1TB M.2",
+                "productPhoto": "//avatars.mds.yandex.net/get-mpic/123/orig",
+            },
+            "price": 6490,
+            "discount": 28,
+            "promise": 320,
+            "stockAmount": 14,
+        }
+    }
+    res = parse_link_response(payload)
+    assert res.short_url == "https://market.yandex.ru/cc/XYZ99"
+    assert res.product_photo == "https://avatars.mds.yandex.net/get-mpic/123/orig"
+    assert res.price_rub == 6490.0
+    assert res.discount_pct == 28.0
+    assert res.promise_rub == 320.0
+    assert res.stock_count == 14
+    assert res.promise == "320 ₽"
+    assert res.stock_amount == "14 шт."
+    assert res.potential_discount == "28%"
+
+
 async def test_resolve_partner_link_uses_slug_when_captcha_returns_stub_title() -> None:
     cc_url = "https://market.yandex.ru/cc/SLUG1"
 
     async def stub_scrape(url: str, **kwargs) -> ScrapedProduct:
-        # Имитация заглушки с title «Яндекс Маркет», но редирект уже дал slug
         return ScrapedProduct(
             title="Яндекс Маркет",
             blocked=True,
@@ -50,8 +86,8 @@ async def test_resolve_partner_link_uses_slug_when_captcha_returns_stub_title() 
                 {
                     "product_id": "555666777",
                     "title": "Набор 5 перцев в мельницах",
-                    "price_rub": 490.0,
-                    "price_old_rub": 790.0,
+                    "price_rub": 1290.0,
+                    "price_old_rub": 1890.0,
                     "rating": 4.9,
                     "rating_count": 310,
                     "image": "https://avatars.mds.yandex.net/get/pepper.jpg",
@@ -64,99 +100,216 @@ async def test_resolve_partner_link_uses_slug_when_captcha_returns_stub_title() 
     assert seen_queries == ["набор 5 перцев"]
     assert product.ok is True
     assert product.title == "Набор 5 перцев в мельницах"
-    assert product.price == "490 ₽"
-    assert product.old_price == "790 ₽"
+    assert product.price == "1 290 ₽"
+    assert product.old_price == "1 890 ₽"
 
 
-async def test_find_best_deals_filters_deduplicates_and_graceful_fallback_ozon(db) -> None:
+def test_filter_candidate_rejects_zero_stock_low_promise_huge_discount_and_cheaper_wb() -> None:
     cfg = make_config(
+        deal_min_price=1000,
+        min_discount_pct=25.0,
+        max_discount_pct=70.0,
+        min_promise_rub=50.0,
+        min_rating=4.6,
+        min_reviews=30,
+    )
+    base = dict(
+        product_id="1",
+        normalized_key="ym:item:1",
+        title="Клавиатура",
+        price=2000.0,
+        old_price=3000.0,
+        discount_pct=33.3,
+        rating=4.8,
+        reviews_count=100,
+        stock_count=5,
+        promise_rub=120.0,
+        wb_price=2400.0,
+    )
+    assert filter_candidate(DealCandidate(**base), cfg)[0] is True
+    assert filter_candidate(DealCandidate(**{**base, "stock_count": 0}), cfg)[0] is False
+    assert filter_candidate(DealCandidate(**{**base, "promise_rub": 20.0}), cfg)[0] is False
+    assert filter_candidate(DealCandidate(**{**base, "discount_pct": 85.0}), cfg)[0] is False
+    assert filter_candidate(DealCandidate(**{**base, "price": 800.0}), cfg)[0] is False
+    assert filter_candidate(DealCandidate(**{**base, "wb_price": 1800.0}), cfg)[0] is False
+
+
+def test_build_wb_compare_query_shortens_long_title() -> None:
+    q = build_wb_compare_query("Xiaomi", "Беспроводные наушники Redmi Buds 6 черный новый ростест с шумоподавлением")
+    assert q.startswith("Xiaomi")
+    assert len(q.split()) <= 5
+
+
+async def test_find_best_deals_max_one_per_query_and_skips_missing_cc(db) -> None:
+    cfg = make_config(
+        yandex_api_token="TOKEN_X",
+        yandex_clid="555",
         min_rating=4.6,
         min_reviews=30,
         min_discount_pct=25.0,
-        deal_min_price=300,
+        max_discount_pct=70.0,
+        min_promise_rub=50.0,
+        deal_min_price=1000,
         deal_max_price=50000,
         dedup_days=7,
     )
 
-    # Товар already-seen должен быть отброшен до compare_prices
-    db.mark_product_seen("ym:item:111111", title="Уже постили вчера")
+    def api_handler(request: httpx.Request) -> httpx.Response:
+        target = request.url.params.get("url", "")
+        if "nocc" in target:
+            return httpx.Response(200, json={"result": {"link": {"url": target}}})
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "link": {
+                        "shortUrl": "https://market.yandex.ru/cc/GOOD1",
+                        "title": "Механическая клавиатура Keychron K2 Pro",
+                        "productPhoto": "https://avatars.mds.yandex.net/api_main.jpg",
+                    },
+                    "price": 6000,
+                    "discount": 35,
+                    "promise": 250,
+                    "stockAmount": 7,
+                }
+            },
+        )
+
+    def factory(**kwargs) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(api_handler), **kwargs)
+
+    affiliate = YandexAffiliateClient(cfg, client_factory=factory)
 
     async def fake_search(query: str, **kwargs):
         return {
             "items": [
                 {
-                    "product_id": "111111",
-                    "title": "Уже постили вчера",
-                    "price_rub": 1000.0,
-                    "price_old_rub": 2000.0,
+                    "product_id": "100",
+                    "title": "Товар без cc-ссылки",
+                    "price_rub": 2000.0,
+                    "price_old_rub": 4000.0,
                     "rating": 4.9,
                     "rating_count": 200,
-                    "url": "https://market.yandex.ru/product--old/111111",
-                    "image": "https://cdn.example/old.jpg",
+                    "url": "https://market.yandex.ru/product--nocc/100",
+                    "image": "https://avatars.mds.yandex.net/nocc.jpg",
                 },
                 {
-                    "product_id": "222222",
-                    "title": "Плохой рейтинг",
-                    "price_rub": 1000.0,
-                    "price_old_rub": 2000.0,
-                    "rating": 4.2,
-                    "rating_count": 100,
-                    "url": "https://market.yandex.ru/product--low/222222",
-                },
-                {
-                    "product_id": "333333",
-                    "title": "Механическая клавиатура RGB",
+                    "product_id": "200",
+                    "title": "Keychron K2",
                     "brand": "Keychron",
-                    "price_rub": 3000.0,
-                    "price_old_rub": 4500.0,
+                    "price_rub": 6000.0,
+                    "price_old_rub": 10000.0,
+                    "rating": 4.9,
+                    "rating_count": 250,
+                    "url": "https://market.yandex.ru/product--kbd1/200",
+                    "image": "https://avatars.mds.yandex.net/search_2.jpg",
+                },
+                {
+                    "product_id": "300",
+                    "title": "Второй товар в том же запросе",
+                    "brand": "Keychron",
+                    "price_rub": 5000.0,
+                    "price_old_rub": 7000.0,
                     "rating": 4.8,
                     "rating_count": 150,
-                    "url": "https://market.yandex.ru/product--kbd/333333",
-                    "image": "https://cdn.example/kbd1.jpg",
+                    "url": "https://market.yandex.ru/product--kbd2/300",
+                    "image": "https://avatars.mds.yandex.net/search_3.jpg",
                 },
             ]
         }
 
     async def fake_compare(**kwargs):
-        # Ozon недоступен/без оффера, WB дороже ЯМ — graceful fallback не роняет выборку
+        assert kwargs["sources"] == ["wildberries"]
         return {
-            "complete": False,
+            "complete": True,
             "sources_ok": ["wildberries"],
-            "source_outcomes": [
-                {"source": "wildberries", "status": "ok"},
-                {"source": "ozon", "status": "blocked"},
-            ],
             "offers": [
-                {
-                    "source": "wildberries",
-                    "price_rub": 3890.0,
-                    "price_kind": "regular",
-                    "currency": "rub",
-                    "in_stock": True,
-                }
+                {"source": "wildberries", "price_rub": 7900.0, "price_kind": "regular", "currency": "rub", "in_stock": True}
             ],
         }
-
-    async def fake_history(**kwargs):
-        return {"avg_price_rub": 4400.0, "is_fake_discount": False}
 
     deals = await find_best_deals(
         cfg,
         db,
-        limit=2,
+        limit=3,
         queries=["механическая клавиатура"],
+        affiliate=affiliate,
         search_fn=fake_search,
         compare_fn=fake_compare,
-        history_fn=fake_history,
     )
+    # Строго 1 товар на запрос, с пропуском nocc, и пересчитанной старой ценой от API (6000 / 0.65 = 9231)
     assert len(deals) == 1
-    assert deals[0].product_id == "333333"
-    assert deals[0].wb_price == 3890.0
-    assert deals[0].ozon_price is None
+    d = deals[0]
+    assert d.product_id == "200"
+    assert d.affiliate_url == "https://market.yandex.ru/cc/GOOD1"
+    assert d.images[0] == "https://avatars.mds.yandex.net/api_main.jpg"
+    assert d.images[1] == "https://avatars.mds.yandex.net/search_2.jpg"
+    assert d.price == 6000.0
+    assert d.old_price == 9231.0
+    assert d.promise == "250 ₽"
+    assert d.stock_amount == "7 шт."
+    assert d.wb_price == 7900.0
+
+
+async def test_build_and_render_skips_when_no_real_photo_or_no_cc_link(db, monkeypatch) -> None:
+    import bot as bot_module
+
+    async def no_images(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(bot_module, "download_product_images", no_images)
+    cfg = make_config(db_path=db.db_path, yandex_api_token="", yandex_clid="")
+    aff = YandexAffiliateClient(cfg)
+    skipped_photo = await build_and_render_cozy_post(
+        db,
+        cfg,
+        aff,
+        {"title": "Товар без фото", "price": 2000, "photo_url": "https://cdn.example/missing.jpg"},
+        original_url="https://market.yandex.ru/product--x/1",
+        normalized_key="ym:item:1",
+        affiliate_url="https://market.yandex.ru/cc/OK1",
+        require_photo=True,
+    )
+    assert skipped_photo is None
+
+    async def ok_images(*args, **kwargs):
+        return [_png_bytes()]
+
+    monkeypatch.setattr(bot_module, "download_product_images", ok_images)
+    cfg_api = make_config(db_path=db.db_path, yandex_api_token="TOK", yandex_clid="555")
+    aff_api = YandexAffiliateClient(cfg_api)
+    skipped_cc = await build_and_render_cozy_post(
+        db,
+        cfg_api,
+        aff_api,
+        {"title": "Товар без cc", "price": 2000, "photo_url": "https://cdn.example/ok.jpg"},
+        original_url="https://market.yandex.ru/product--x/2",
+        normalized_key="ym:item:2",
+        affiliate_url="https://market.yandex.ru/card/x/2",
+        require_photo=True,
+        require_cc_link=True,
+    )
+    assert skipped_cc is None
+
+
+def test_compact_service_header_separate_from_clean_channel_caption() -> None:
+    header = build_service_header(
+        {
+            "promise": "320 ₽",
+            "stock_amount": "14 шт.",
+            "wb_price": "7900",
+            "original_url": "https://market.yandex.ru/product--kbd/200",
+        }
+    )
+    assert "\n" not in header
+    assert "💰 320 ₽" in header
+    assert "Ост: 14 шт." in header
+    assert "WB: 7900 ₽" in header
+    assert "Открыть товар на ЯМ" in header
 
 
 async def test_fake_discount_rejected_by_price_history() -> None:
-    cfg = make_config(min_rating=4.6, min_reviews=30, min_discount_pct=25.0)
+    cfg = make_config(min_rating=4.6, min_reviews=30, min_discount_pct=25.0, deal_min_price=1000)
     cand = DealCandidate(
         product_id="444444",
         normalized_key="ym:item:444444",
@@ -191,7 +344,7 @@ def test_seen_products_expires_after_7_days(db) -> None:
 async def test_safe_create_link_fallback_and_official_api() -> None:
     cfg_no_token = make_config(yandex_api_token="", yandex_clid="")
     client_no_token = YandexAffiliateClient(cfg_no_token)
-    url, erid, via_api = await client_no_token.safe_create_link("https://market.yandex.ru/cc/MY123")
+    url, _, via_api = await client_no_token.safe_create_link("https://market.yandex.ru/cc/MY123")
     assert url == "https://market.yandex.ru/cc/MY123"
     assert via_api is False
 
@@ -218,8 +371,6 @@ async def test_safe_create_link_fallback_and_official_api() -> None:
 
 
 async def test_llm_disabled_never_calls_network() -> None:
-    from llm import OpenAICompatClient
-
     def fail_factory(**kwargs):
         raise AssertionError("LLM HTTP client не должен вызываться при LLM_ENABLED=false")
 

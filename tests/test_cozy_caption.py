@@ -1,4 +1,4 @@
-"""Тесты строго минималистичного caption в стиле COZY SALE и флага SHOW_ERID."""
+"""Тесты ультра-минималистичного 2-строчного caption (COZY SALE / ELECTRONIC SALES) и флага SHOW_ERID."""
 
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ from postcard import attach_partner_link, build_cozy_caption
 CC_URL = "https://market.yandex.ru/cc/COZY123"
 
 
-def test_cozy_caption_full_with_competitors_and_promo() -> None:
+def test_cozy_caption_strict_two_lines_no_currency_no_competitors() -> None:
     caption = build_cozy_caption(
         {
             "old_price": 1990,
             "price": 1290,
             "wb_price": 1850,
             "ozon_price": 1790,
-            "promo_code": "SREDA10",
+            "promo_code": "",
         },
         CC_URL,
         erid="TESTERID",
@@ -26,32 +26,34 @@ def test_cozy_caption_full_with_competitors_and_promo() -> None:
     lines = strip_html_tags(caption).splitlines()
     assert lines == [
         "1990 > 1290",
-        "WB: 1850 · Ozon: 1790",
-        "Промокод: SREDA10",
         CC_URL,
     ]
-    assert "<code>SREDA10</code>" in caption
+    assert "₽" not in caption
+    assert "WB" not in caption and "Ozon" not in caption
     assert "erid" not in caption and "Реклама" not in caption
 
 
-def test_cozy_caption_without_old_price_and_only_higher_competitors() -> None:
+def test_cozy_caption_without_old_price_and_with_bare_promo() -> None:
     caption = build_cozy_caption(
         {
             "old_price": None,
             "price": "1 290 ₽",
-            "wb_price": 1100,  # ниже ЯМ -> не выводим
-            "ozon_price": 1650,  # выше ЯМ -> выводим
-            "promo_code": "",
+            "wb_price": 1650,
+            "promo_code": "NOV500",
         },
         CC_URL,
         show_erid=False,
     )
-    lines = caption.splitlines()
+    lines = strip_html_tags(caption).splitlines()
     assert lines == [
-        "1290 ₽",
-        "Ozon: 1650",
+        "1290",
         CC_URL,
+        "",
+        "NOV500",
     ]
+    assert "Промокод" not in caption
+    assert "<code>NOV500</code>" in caption
+    assert "₽" not in caption and "WB" not in caption
 
 
 def test_cozy_caption_respects_show_erid_true_and_monetization_guard() -> None:
@@ -63,7 +65,7 @@ def test_cozy_caption_respects_show_erid_true_and_monetization_guard() -> None:
         ad_label_no_erid="Реклама. ООО «Яндекс Маркет», ИНН 9704254424.",
         show_erid=True,
     )
-    assert "990 ₽" in caption
+    assert caption.startswith("990\n")
     assert "erid: ERID42" in caption
     post = {
         "original_url": "https://market.yandex.ru/product--x/123",

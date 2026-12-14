@@ -71,7 +71,9 @@ class Config:
     llm_enabled: bool = False
     show_erid: bool = False
     min_discount_pct: float = 25.0
-    deal_min_price: int = 300
+    max_discount_pct: float = 70.0
+    min_promise_rub: float = 50.0
+    deal_min_price: int = 1000
     deal_max_price: int = 50000
     deal_queries_per_run: int = 3
     categories_path: str = "config/categories.json"
@@ -81,6 +83,7 @@ class Config:
     post_window_end: str = "22:00"
     auto_publish: bool = False
     auto_search_interval_minutes: int = 120
+    direct_image_download: bool = True
 
     @property
     def resolved_llm_model(self) -> str:
@@ -200,7 +203,7 @@ def load_config() -> Config:
         timezone=_env("TIMEZONE", "Europe/Moscow"),
         db_path=_env("DB_PATH", "data/yanmarket.db"),
         marketplace_sources=_env(
-            "MARKETPLACE_SOURCES", "wildberries,ozon,yandex_market,compare"
+            "MARKETPLACE_SOURCES", "wildberries,yandex_market,compare"
         ),
         min_real_discount_pct=_env_float("MIN_REAL_DISCOUNT_PCT", 15.0, 0.0),
         min_rating=_env_float("MIN_RATING", 4.6, 0.0),
@@ -215,7 +218,9 @@ def load_config() -> Config:
         llm_enabled=_env_bool("LLM_ENABLED", False),
         show_erid=_env_bool("SHOW_ERID", False),
         min_discount_pct=_env_float("MIN_DISCOUNT_PCT", 25.0, 0.0),
-        deal_min_price=_env_int("DEAL_MIN_PRICE", 300, 0),
+        max_discount_pct=_env_float("MAX_DISCOUNT_PCT", 70.0, 1.0),
+        min_promise_rub=_env_float("MIN_PROMISE_RUB", 50.0, 0.0),
+        deal_min_price=_env_int("DEAL_MIN_PRICE", 1000, 0),
         deal_max_price=_env_int("DEAL_MAX_PRICE", 50000, 1),
         deal_queries_per_run=_env_int("DEAL_QUERIES_PER_RUN", 3, 1),
         categories_path=_env("CATEGORIES_PATH", "config/categories.json"),
@@ -225,4 +230,5 @@ def load_config() -> Config:
         post_window_end=_env("POST_WINDOW_END", "22:00"),
         auto_publish=_env_bool("AUTO_PUBLISH", False),
         auto_search_interval_minutes=_env_int("AUTO_SEARCH_INTERVAL_MINUTES", 120, 5),
+        direct_image_download=_env_bool("DIRECT_IMAGE_DOWNLOAD", True),
     )

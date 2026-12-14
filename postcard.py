@@ -77,42 +77,32 @@ def build_cozy_caption(
     *,
     show_erid: bool = False,
 ) -> str:
-    """Строго минималистичный caption поста (стиль COZY SALE).
+    """Ультра-минималистичный caption поста для канала (COZY SALE / ELECTRONIC SALES).
 
     Формат:
-      1) "{OLD_PRICE} > {NEW_PRICE}" (или "{NEW_PRICE} ₽", если старой цены нет)
-      2) Опционально: "WB: {WB_PRICE} · Ozon: {OZON_PRICE}" (только площадки дороже ЯМ)
-      3) Опционально: "Промокод: <code>{PROMO_CODE}</code>"
-      4) Чистая реферальная ссылка "{REF_URL}"
-      5) Опционально (только при show_erid=True): маркировка erid
+      1) "{OLD_PRICE} > {NEW_PRICE}" (целые числа без ₽; если старой цены нет — "{NEW_PRICE}")
+      2) "{REF_URL}" (чистая ссылка https://market.yandex.ru/cc/...)
+      3) Опционально: пустая строка + только код промокода (например "NOV500"), без слова "Промокод:"
+      4) Опционально (только при show_erid=True): маркировка erid
     """
     new_price = _parse_int_price(product_info.get("price"))
     old_price = _parse_int_price(product_info.get("old_price"))
-    wb_price = _parse_int_price(product_info.get("wb_price"))
-    ozon_price = _parse_int_price(product_info.get("ozon_price"))
 
     if new_price is not None and old_price is not None and old_price > new_price:
         lines = [f"{old_price} > {new_price}"]
     elif new_price is not None:
-        lines = [f"{new_price} ₽"]
+        lines = [f"{new_price}"]
     else:
-        raw_price = str(product_info.get("price") or "").strip()
+        raw_price = re.sub(r"\s*₽\s*", "", str(product_info.get("price") or "").strip())
         lines = [html.escape(raw_price)] if raw_price else ["Цена в карточке"]
-
-    competitors: list[str] = []
-    if wb_price is not None and (new_price is None or wb_price > new_price):
-        competitors.append(f"WB: {wb_price}")
-    if ozon_price is not None and (new_price is None or ozon_price > new_price):
-        competitors.append(f"Ozon: {ozon_price}")
-    if competitors:
-        lines.append(" · ".join(competitors))
-
-    promo = str(product_info.get("promo_code") or "").strip()
-    if promo:
-        lines.append(f"Промокод: <code>{html.escape(promo)}</code>")
 
     clean_url = (affiliate_url or "").strip()
     lines.append(html.escape(clean_url, quote=True) if clean_url else "Ссылка появится здесь")
+
+    promo = str(product_info.get("promo_code") or "").strip()
+    if promo:
+        lines.append("")
+        lines.append(f"<code>{html.escape(promo)}</code>")
 
     if show_erid:
         label = build_ad_label(erid, ad_label_template, ad_label_no_erid)

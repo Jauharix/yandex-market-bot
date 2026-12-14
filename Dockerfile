@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends fonts-roboto fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements*.txt ./
