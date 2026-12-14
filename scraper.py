@@ -94,6 +94,52 @@ def parse_bought_count(raw: Any) -> int | None:
     return None
 
 
+KNOWN_BRANDS = (
+    "AULA", "RIDBERG", "REDMOND", "HAIER", "XIAOMI", "ONKRON", "LOGITECH",
+    "ANKER", "BASEUS", "UGREEN", "KEYCHRON", "DREAME", "ROBOROCK", "SAMSUNG",
+    "PHILIPS", "BOSCH", "MAKITA", "DEKO", "TUVIO", "COMMO", "KITFORT",
+    "POLARIS", "TEFAL", "BRAUN", "GARMIN", "APPLE", "HUAWEI", "HONOR",
+    "REALME", "ONEPLUS", "LENOVO", "ASUS", "ACER", "MSI", "HYPERX", "RAZER",
+    "STEELSERIES", "JBL", "SONY", "MARSHALL", "EDIFIER", "YANDEX", "ЯНДЕКС",
+    "SBER", "СБЕР", "BEKO", "INDESIT", "LG", "HISENSE", "TCL", "MIDEA",
+    "KARCHER", "DYSON", "DEWALT", "METABO", "INTERSKOL", "ИНТЕРСКОЛ", "ЗУБР",
+)
+
+_NON_BRAND_LATIN = frozenset(
+    {
+        "USB", "RGB", "LED", "TWS", "PRO", "MAX", "MINI", "PLUS", "LITE", "ULTRA",
+        "AIR", "WIFI", "WI-FI", "BT", "NFC", "ANC", "ENC", "SSD", "HDD", "NVME",
+        "SATA", "DDR", "HDMI", "TYPE", "TYPE-C", "GAN", "ATX", "IPS", "OLED",
+        "AMOLED", "QLED", "LCD", "UHD", "FHD", "QHD", "DPI", "FPS", "RPM",
+        "MAH", "EAC", "GLOBAL", "OEM", "NEW", "SET", "KIT", "HOME", "SMART",
+        "BLACK", "WHITE", "GRAY", "GREY", "BLUE", "RED", "GREEN", "GOLD", "SILVER",
+        "RU", "EU", "US", "CN", "PC", "TV", "AC", "DC", "IP",
+    }
+)
+
+
+def infer_brand_from_title(title: str) -> str:
+    """Лёгкий фолбэк извлечения бренда из названия товара, если brand/brandName пустой."""
+    clean = re.sub(r"\s+", " ", (title or "").strip())
+    if not clean:
+        return ""
+
+    upper = clean.upper()
+    for brand in KNOWN_BRANDS:
+        if re.search(rf"(?<![A-ZА-ЯЁ0-9]){re.escape(brand)}(?![A-ZА-ЯЁ0-9])", upper):
+            return brand
+
+    # Ищем первый осмысленный латинский токен бренда (например, Aula, Keychron, Varmilo)
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9-]{1,20}", clean):
+        tok_up = token.upper()
+        if tok_up in _NON_BRAND_LATIN or len(token) < 3 or token.isdigit():
+            continue
+        if re.fullmatch(r"[A-Z]?\d+[A-Za-z]*", token):
+            continue
+        return tok_up
+    return ""
+
+
 def normalize_title_key(title: str) -> str:
     """Нормализует название товара для надёжного сопоставления с HTML-дампом."""
     clean = re.sub(r"[^\w\s]", " ", (title or "").lower())
@@ -109,7 +155,7 @@ def extract_ids_from_url(url: str) -> list[str]:
     for m in re.finditer(r"/(?:card|product--[^/]+|offer)/(?:[^/?#]+/)?(\d{5,})", url):
         if m.group(1) not in ids:
             ids.append(m.group(1))
-    for m in re.finditer(r"[?&](?:productId|skuId|sku|modelid)=(\d{5,})", url, re.IGNORECASE):
+    for m in re.finditer(r"[?&](?:productId|skuId|market_sku|marketSku|sku|modelid)=(\d{5,})", url, re.IGNORECASE):
         if m.group(1) not in ids:
             ids.append(m.group(1))
     return ids
@@ -176,7 +222,10 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
 
     def _keys_for_node(node: dict[str, Any]) -> list[str]:
         keys: list[str] = []
-        for k in ("productId", "product_id", "skuId", "sku_id", "wareMd5"):
+        for k in (
+            "productId", "product_id", "skuId", "sku_id",
+            "marketSku", "market_sku", "sku", "wareMd5", "ware_md5",
+        ):
             val = str(node.get(k) or "").strip()
             if val and val not in keys:
                 keys.append(val)
@@ -267,7 +316,7 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         rel_pos = m.start() - left_bound
 
         # Находим ближайшие границы одного JSON-объекта без смешивания нескольких товаров
-        pids = list(re.finditer(r'"(?:productId|product_id|skuId|sku_id)"\s*:\s*"?(\d{5,})"?', window))
+        pids = list(re.finditer(r'"(?:productId|product_id|skuId|sku_id|marketSku|market_sku)"\s*:\s*"?(\d{5,})"?', window))
         if len(pids) > 1:
             # Оставляем только участок вокруг ближайшего к маркеру productId
             nearest = min(pids, key=lambda pm: abs(pm.start() - rel_pos))
@@ -279,12 +328,12 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
 
         found_keys: list[str] = []
         for km in re.finditer(
-            r'"(?:productId|product_id|skuId|sku_id|id)"\s*:\s*"?(\d{5,})"?',
+            r'"(?:productId|product_id|skuId|sku_id|marketSku|market_sku|sku|id)"\s*:\s*"?(\d{5,})"?',
             window,
         ):
             if km.group(1) not in found_keys:
                 found_keys.append(km.group(1))
-        for wm in re.finditer(r'"wareMd5"\s*:\s*"([^"]+)"', window):
+        for wm in re.finditer(r'"(?:wareMd5|ware_md5)"\s*:\s*"([^"]+)"', window):
             if wm.group(1) not in found_keys:
                 found_keys.append(wm.group(1))
         for um in re.finditer(r'/(?:card|product--[^/]+)/(?:[^/"\'\s?]+/)?(\d{5,})', window):

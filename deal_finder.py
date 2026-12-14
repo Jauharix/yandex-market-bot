@@ -30,6 +30,7 @@ from market_research import _as_float, _get, best_offer
 from scraper import (
     extract_ids_from_url,
     extract_search_extras_from_html,
+    infer_brand_from_title,
     is_stub_title,
     normalize_title_key,
     parse_bought_count,
@@ -54,6 +55,8 @@ _STOP_WORDS = frozenset(
 @dataclass
 class DealCandidate:
     product_id: str = ""
+    sku_id: str = ""
+    ware_md5: str = ""
     normalized_key: str = ""
     title: str = ""
     brand: str = ""
@@ -209,7 +212,17 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
         reviews_count = 0
 
     url = str(_get(item, "url", "") or "").strip()
-    product_id = str(_get(item, "product_id", "") or _get(item, "sku_id", "") or "").strip()
+    product_id = str(_get(item, "product_id", "") or _get(item, "productId", "") or "").strip()
+    sku_id = str(
+        _get(item, "sku_id")
+        or _get(item, "skuId")
+        or _get(item, "market_sku")
+        or _get(item, "marketSku")
+        or ""
+    ).strip()
+    if not product_id:
+        product_id = sku_id
+    ware_md5 = str(_get(item, "ware_md5") or _get(item, "wareMd5") or "").strip()
     norm_key = normalize_market_url(url) if url else ""
     if not norm_key and product_id:
         norm_key = f"ym:item:{product_id}"
@@ -233,6 +246,8 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
 
     return DealCandidate(
         product_id=product_id,
+        sku_id=sku_id,
+        ware_md5=ware_md5,
         normalized_key=norm_key,
         title=title,
         brand=brand,
@@ -466,8 +481,9 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
 
     for cand in candidates:
         lookup_keys: list[str] = []
-        if cand.product_id:
-            lookup_keys.append(cand.product_id)
+        for direct_id in (cand.product_id, cand.sku_id, cand.ware_md5):
+            if direct_id and direct_id not in lookup_keys:
+                lookup_keys.append(direct_id)
         for uid in extract_ids_from_url(cand.url):
             if uid not in lookup_keys:
                 lookup_keys.append(uid)
@@ -493,16 +509,18 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
                             if val and not matched.get(field_name):
                                 matched[field_name] = val
 
-        if not matched:
-            continue
-        if not cand.brand and matched.get("brand"):
-            cand.brand = str(matched["brand"])
-        if cand.bought_count is None and matched.get("bought_count"):
-            cand.bought_count = int(matched["bought_count"])
-        if not cand.bought_text and matched.get("bought_text"):
-            cand.bought_text = str(matched["bought_text"])
-        elif cand.bought_count and not cand.bought_text:
-            cand.bought_text = f"{cand.bought_count} купили"
+        if matched:
+            if not cand.brand and matched.get("brand"):
+                cand.brand = str(matched["brand"])
+            if cand.bought_count is None and matched.get("bought_count"):
+                cand.bought_count = int(matched["bought_count"])
+            if not cand.bought_text and matched.get("bought_text"):
+                cand.bought_text = str(matched["bought_text"])
+            elif cand.bought_count and not cand.bought_text:
+                cand.bought_text = f"{cand.bought_count} купили"
+
+        if not cand.brand:
+            cand.brand = infer_brand_from_title(cand.title)
 
 
 async def search_yandex_deals(
@@ -542,6 +560,9 @@ async def search_yandex_deals(
     if raw_html:
         pages.append(raw_html)
     _apply_html_extras(candidates, pages)
+    for cand in candidates:
+        if not cand.brand:
+            cand.brand = infer_brand_from_title(cand.title)
     return candidates
 
 

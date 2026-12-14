@@ -26,7 +26,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from outbound_http import async_client
-from scraper import parse_bought_count
+from scraper import infer_brand_from_title, parse_bought_count
 
 logger = logging.getLogger("yanmarket_bot.card_renderer")
 
@@ -165,11 +165,21 @@ def _fit_photo_slot(
     canvas = Image.new("RGBA", (w, h), (*_CARD_BG, 255))
     rgba = img.convert("RGBA")
 
+    slot_ratio = h / max(1, w)
+    img_ratio = rgba.height / max(1, rgba.width)
+
     if crop_to_fill:
-        fitted = ImageOps.fit(rgba, (w, h), Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-        canvas.paste(fitted, (0, 0), fitted)
+        # Никогда не режем верх инфографики: если фото близко к 3:4 (ratio <= 1.45), вписываем без обрезки,
+        # либо при точном совпадении/сильно вытянутых фото кропаем строго с якорем y=0 (верх не срезается).
+        if abs(img_ratio - slot_ratio) <= 0.12 or img_ratio > 1.45:
+            fitted = ImageOps.fit(rgba, (w, h), Image.Resampling.LANCZOS, centering=(0.5, 0.0))
+            canvas.paste(fitted, (0, 0), fitted)
+        else:
+            scale_fit = ImageOps.contain(rgba, (w, h), Image.Resampling.LANCZOS)
+            ox = (w - scale_fit.width) // 2
+            oy = (h - scale_fit.height) // 2
+            canvas.paste(scale_fit, (ox, oy), scale_fit)
     else:
-        # Для портретной карточки вписываем аккуратно без серых полос (чистый белый фон)
         scale_fit = ImageOps.contain(rgba, (w, h), Image.Resampling.LANCZOS)
         ox = (w - scale_fit.width) // 2
         oy = (h - scale_fit.height) // 2
@@ -185,6 +195,8 @@ def _split_brand_and_title(product: dict[str, Any]) -> tuple[str, str]:
     if not title:
         title = brand or "Находка на Яндекс Маркете"
         brand = ""
+    if not brand:
+        brand = infer_brand_from_title(title)
     if brand:
         if title.lower().startswith(brand.lower()):
             rest = title[len(brand) :].lstrip(" ›:-—")
@@ -370,12 +382,11 @@ def render_product_card(
     width: int = 840,
     output_format: str = "PNG",
 ) -> bytes:
-    """Рендерит мобильную карточку ЯМ на чистом белом фоне (840px, карусель 1–2 фото + типографика)."""
+    """Рендерит мобильную карточку ЯМ на чистом белом фоне (840px, портрет 3:4 без обрезки верха)."""
     pad = 16
     photo_gap = 12
     radius = 24
     content_width = width - pad * 2
-    photo_height = 780
 
     decoded_imgs: list[Image.Image] = []
     for raw in (images or [])[:2]:
@@ -383,6 +394,14 @@ def render_product_card(
             decoded = _decode_image_bytes(raw)
             if decoded is not None:
                 decoded_imgs.append(decoded)
+
+    # Портретная пропорция 3:4: для 1 фото на всю ширину (~1077px), для карусели из 2 фото под 72% левый слот (~776px)
+    if len(decoded_imgs) >= 2:
+        left_w = int(round(content_width * 0.72))
+        photo_height = int(round(left_w * 4 / 3))
+    else:
+        left_w = content_width
+        photo_height = int(round(content_width * 4 / 3))
 
     bold_font = _load_font(28, bold=True)
     regular_font = _load_font(28, bold=False)
@@ -408,17 +427,14 @@ def render_product_card(
     total_height = pad + photo_height + 20 + title_h + meta_gap + meta_h + bottom_pad
     base = Image.new("RGBA", (width, total_height), (*_CARD_BG, 255))
 
-    # Верхняя область фото (~75–80% высоты): 2 фото (эффект карусели) или 1 фото крупно
+    # Верхняя область фото 3:4: 2 фото (эффект карусели) или 1 фото без обрезки верха
     if len(decoded_imgs) >= 2:
-        # ~72% ширины под главное фото + зазор 12px + ~26% выглядывает второе фото вправо до края холста
-        left_w = int(round(content_width * 0.72))
         right_w = width - (pad + left_w + photo_gap)
-        slot_1 = _fit_photo_slot(decoded_imgs[0], (left_w, photo_height), radius=radius, right_rounded=True)
+        slot_1 = _fit_photo_slot(decoded_imgs[0], (left_w, photo_height), radius=radius, right_rounded=True, crop_to_fill=False)
         slot_2 = _fit_photo_slot(decoded_imgs[1], (right_w, photo_height), radius=radius, right_rounded=False, crop_to_fill=True)
         base.alpha_composite(slot_1, (pad, pad))
         base.alpha_composite(slot_2, (pad + left_w + photo_gap, pad))
     elif len(decoded_imgs) == 1:
-        # Плотный cover-кроп по всей ширине верхней области карточки (без белых полос по бокам)
         slot_1 = _fit_photo_slot(
             decoded_imgs[0],
             (content_width, photo_height),

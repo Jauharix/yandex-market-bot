@@ -55,7 +55,29 @@ def test_render_mobile_card_white_bg_two_photos_carousel() -> None:
         assert img.getpixel((837, img.height - 3)) == (255, 255, 255)
 
 
-def test_render_mobile_card_single_photo_rgba_and_hidden_fields() -> None:
+def test_render_mobile_card_single_photo_3_4_never_crops_top() -> None:
+    # 3:4 инфографика (600x800) с красной полосой в самом верху (y=0..40)
+    infographic = Image.new("RGB", (600, 800), (240, 240, 240))
+    for y in range(40):
+        for x in range(600):
+            infographic.putpixel((x, y), (220, 30, 30))
+    buf = io.BytesIO()
+    infographic.save(buf, format="PNG")
+
+    raw = render_product_card(
+        {"brand": "", "title": "Механическая клавиатура AULA F75 беспроводная"},
+        [buf.getvalue()],
+    )
+    with Image.open(io.BytesIO(raw)) as img:
+        assert img.width == 840
+        assert img.height >= 1100  # портретная 3:4 область фото (~1077px)
+        # Верхняя красная полоса (y=pad+10=26, x=420) должна остаться на месте и не быть обрезанной
+        top_px = img.getpixel((420, 26))
+        assert top_px[0] > 180 and top_px[1] < 60 and top_px[2] < 60
+
+
+def test_render_mobile_card_horizontal_photo_contained_without_side_crop() -> None:
+    # Широкое горизонтальное фото (800x200) с синим левым/правым краями — должно вписаться целиком по ширине
     product = {
         "brand": "",
         "title": "Набор для специй 5 штук",
@@ -63,7 +85,6 @@ def test_render_mobile_card_single_photo_rgba_and_hidden_fields() -> None:
         "reviews_count": 0,
         "bought_text": None,
     }
-    # Широкое фото (800x200) в режиме cover должно полностью заполнить верхний слот без белых полос по бокам
     raw = render_product_card(
         product,
         [_img_bytes((35, 140, 210), size=(800, 200), mode="RGBA")],
@@ -74,18 +95,25 @@ def test_render_mobile_card_single_photo_rgba_and_hidden_fields() -> None:
         assert img.format == "JPEG"
         assert img.width == 840
         assert img.getpixel((2, 2)) == (255, 255, 255)
-        # Левый и правый края внутри фото-слота (y=400, x=24 и x=815) закрашены цветом фото, не белые
-        left_px = img.getpixel((24, 400))
-        right_px = img.getpixel((815, 400))
+        # По вертикальному центру (y=554) и у левого/правого краёв (x=24, x=815) объект целиком вписан
+        left_px = img.getpixel((24, 554))
+        right_px = img.getpixel((815, 554))
         assert left_px[0] < 100 and left_px[2] > 150
         assert right_px[0] < 100 and right_px[2] > 150
 
 
-def test_rating_meta_formats_bought_count_and_hides_missing_without_dot() -> None:
+def test_rating_meta_formats_bought_count_and_brand_fallback_from_title() -> None:
     from card_renderer import _format_rating_meta, _split_brand_and_title
 
     brand, title = _split_brand_and_title({"brand": "Xiaomi", "title": "Умная лампа Mi LED"})
     assert brand == "XIAOMI" and title == "Умная лампа Mi LED"
+
+    # Фолбэк бренда из названия, если brand пустой
+    inferred_brand, inferred_title = _split_brand_and_title(
+        {"brand": "", "title": "Механическая клавиатура AULA F75 беспроводная RGB"}
+    )
+    assert inferred_brand == "AULA"
+    assert "AULA F75" in inferred_title
 
     rating, meta = _format_rating_meta({"rating": 4.8, "reviews_count": 2900, "bought_count": 671})
     assert rating == 4.8

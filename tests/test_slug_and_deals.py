@@ -532,3 +532,38 @@ async def test_real_ssr_escaped_html_purchase_count_brand_name_and_dom_linking()
     assert grinder.bought_count == 499
     _, grinder_meta = _format_rating_meta(grinder.as_post_info())
     assert grinder_meta == "4.7 (410) · 499 купили"
+
+
+async def test_linking_by_sku_id_ware_md5_and_title_brand_fallback() -> None:
+    from deal_finder import search_yandex_deals
+
+    dump = """
+    <html><body>
+      <script type="application/json">
+      {"items":[{"market_sku":"900112233","wareMd5":"abcMD5xyz","purchaseCount":"662"}]}
+      </script>
+    </body></html>
+    """
+    cfg = make_config()
+
+    async def fake_search(q: str, **kwargs):
+        return {
+            "items": [
+                {
+                    "product_id": "111000222",
+                    "sku_id": "900112233",
+                    "ware_md5": "abcMD5xyz",
+                    "title": "Клавиатура механическая AULA F75 беспроводная",
+                    "price_rub": 4990.0,
+                    "rating": 4.9,
+                    "rating_count": 850,
+                    "url": "https://market.yandex.ru/product--aula-f75/111000222",
+                }
+            ]
+        }
+
+    cands = await search_yandex_deals("aula f75", cfg, search_fn=fake_search, html_pages=[dump])
+    assert len(cands) == 1
+    assert cands[0].brand == "AULA"
+    assert cands[0].bought_count == 662
+    assert cands[0].bought_text == "662 купили"
