@@ -27,7 +27,13 @@ import httpx
 from config import Config
 from db import Database
 from market_research import _as_float, _get, best_offer
-from scraper import extract_search_extras_from_html, is_stub_title, parse_bought_count
+from scraper import (
+    extract_ids_from_url,
+    extract_search_extras_from_html,
+    is_stub_title,
+    normalize_title_key,
+    parse_bought_count,
+)
 from yandex_affiliate import YandexAffiliateClient, normalize_market_url
 
 logger = logging.getLogger("yanmarket_bot.deal_finder")
@@ -153,7 +159,15 @@ def _extract_bought_info(item: Any) -> tuple[int | None, str]:
     if direct.lower() == "none":
         direct = ""
     raw_num = None
-    for key in ("ordersCount", "boughtCount", "soldCount", "orders_count", "bought_count", "sold_count"):
+    for key in (
+        "purchaseCount",
+        "ordersCount",
+        "boughtCount",
+        "soldCount",
+        "orders_count",
+        "bought_count",
+        "sold_count",
+    ):
         val = _get(item, key)
         if val is not None:
             raw_num = val
@@ -202,7 +216,14 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
     if not norm_key:
         norm_key = f"ym:title:{title.lower()[:64]}"
 
-    raw_brand = _get(item, "brand") or _get(item, "vendor") or _get(item, "manufacturer") or ""
+    raw_brand = (
+        _get(item, "brandName")
+        or _get(item, "vendorName")
+        or _get(item, "brand")
+        or _get(item, "vendor")
+        or _get(item, "manufacturer")
+        or ""
+    )
     if isinstance(raw_brand, dict):
         brand = str(raw_brand.get("name") or raw_brand.get("title") or "").strip()
     else:
@@ -431,25 +452,55 @@ _reuse_yandex_cookies = _yandex_search_session
 def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -> None:
     if not candidates or not html_pages:
         return
-    extras_by_pid: dict[str, dict[str, Any]] = {}
+    extras_by_key: dict[str, dict[str, Any]] = {}
     for page_html in html_pages:
-        for pid, info in extract_search_extras_from_html(page_html).items():
-            target = extras_by_pid.setdefault(pid, {})
+        for key, info in extract_search_extras_from_html(page_html).items():
+            target = extras_by_key.setdefault(key, {})
             for k, v in info.items():
                 if v and not target.get(k):
                     target[k] = v
 
+    title_entries = [
+        (k, info) for k, info in extras_by_key.items() if k.startswith("title:")
+    ]
+
     for cand in candidates:
-        pid = cand.product_id
-        if not pid or pid not in extras_by_pid:
+        lookup_keys: list[str] = []
+        if cand.product_id:
+            lookup_keys.append(cand.product_id)
+        for uid in extract_ids_from_url(cand.url):
+            if uid not in lookup_keys:
+                lookup_keys.append(uid)
+        t_key = normalize_title_key(cand.title)
+        if t_key:
+            lookup_keys.append(t_key)
+
+        matched: dict[str, Any] = {}
+        for lk in lookup_keys:
+            if lk in extras_by_key:
+                for field_name, val in extras_by_key[lk].items():
+                    if val and not matched.get(field_name):
+                        matched[field_name] = val
+
+        # Фолбэк по префиксу нормализованного названия, если в выдаче усечённый заголовок
+        if t_key and (not matched.get("brand") or not matched.get("bought_count")):
+            raw_norm = t_key[len("title:") :]
+            if len(raw_norm) >= 12:
+                for ek, info in title_entries:
+                    other = ek[len("title:") :]
+                    if raw_norm in other or other in raw_norm:
+                        for field_name, val in info.items():
+                            if val and not matched.get(field_name):
+                                matched[field_name] = val
+
+        if not matched:
             continue
-        info = extras_by_pid[pid]
-        if not cand.brand and info.get("brand"):
-            cand.brand = str(info["brand"])
-        if cand.bought_count is None and info.get("bought_count"):
-            cand.bought_count = int(info["bought_count"])
-        if not cand.bought_text and info.get("bought_text"):
-            cand.bought_text = str(info["bought_text"])
+        if not cand.brand and matched.get("brand"):
+            cand.brand = str(matched["brand"])
+        if cand.bought_count is None and matched.get("bought_count"):
+            cand.bought_count = int(matched["bought_count"])
+        if not cand.bought_text and matched.get("bought_text"):
+            cand.bought_text = str(matched["bought_text"])
         elif cand.bought_count and not cand.bought_text:
             cand.bought_text = f"{cand.bought_count} купили"
 

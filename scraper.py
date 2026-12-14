@@ -94,17 +94,79 @@ def parse_bought_count(raw: Any) -> int | None:
     return None
 
 
+def normalize_title_key(title: str) -> str:
+    """Нормализует название товара для надёжного сопоставления с HTML-дампом."""
+    clean = re.sub(r"[^\w\s]", " ", (title or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return f"title:{clean[:90]}" if clean else ""
+
+
+def extract_ids_from_url(url: str) -> list[str]:
+    """Извлекает числовые ID товара из /card/.../<id>, /product--.../<id> и query."""
+    if not url:
+        return []
+    ids: list[str] = []
+    for m in re.finditer(r"/(?:card|product--[^/]+|offer)/(?:[^/?#]+/)?(\d{5,})", url):
+        if m.group(1) not in ids:
+            ids.append(m.group(1))
+    for m in re.finditer(r"[?&](?:productId|skuId|sku|modelid)=(\d{5,})", url, re.IGNORECASE):
+        if m.group(1) not in ids:
+            ids.append(m.group(1))
+    return ids
+
+
+def _extract_brand_from_node(node: dict[str, Any]) -> str:
+    for key in ("brandName", "vendorName", "brand", "vendor", "manufacturer"):
+        raw_brand = node.get(key)
+        if isinstance(raw_brand, dict):
+            name = str(raw_brand.get("name") or raw_brand.get("title") or "").strip()
+            if name:
+                return name
+        elif isinstance(raw_brand, str) and raw_brand.strip():
+            return raw_brand.strip()
+    return ""
+
+
+def _extract_bought_from_node(node: dict[str, Any]) -> tuple[int | None, str]:
+    raw_bought = None
+    for key in (
+        "purchaseCount",
+        "ordersCount",
+        "boughtCount",
+        "soldCount",
+        "orders_count",
+        "bought_count",
+        "sold_count",
+    ):
+        val = node.get(key)
+        if val is not None and str(val).strip() != "":
+            raw_bought = val
+            break
+    bought_text = str(
+        node.get("boughtText")
+        or node.get("bought_text")
+        or node.get("ordersText")
+        or ""
+    ).strip()
+    bought_count = parse_bought_count(raw_bought if raw_bought is not None else bought_text)
+    if bought_count and not bought_text:
+        bought_text = f"{bought_count} купили"
+    return bought_count, bought_text
+
+
 def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]:
-    """Извлекает из уже загруженного HTML market.yandex.ru/search bought_count, bought_text и brand по product_id."""
+    """Извлекает из HTML выдачи market.yandex.ru/search purchaseCount/bought_count и brandName/brand."""
     if not page_html:
         return {}
 
+    # Yandex Market SSR хранит JSON-состояние экранированным (&quot;purchaseCount&quot;:&quot;10702&quot;)
+    decoded = html.unescape(page_html)
     extras: dict[str, dict[str, Any]] = {}
 
-    def _merge(pid: str, *, brand: str = "", bought_count: int | None = None, bought_text: str = "") -> None:
-        if not pid:
+    def _merge(key: str, *, brand: str = "", bought_count: int | None = None, bought_text: str = "") -> None:
+        if not key:
             return
-        entry = extras.setdefault(pid, {})
+        entry = extras.setdefault(key, {})
         if brand and not entry.get("brand"):
             entry["brand"] = brand
         if bought_count and not entry.get("bought_count"):
@@ -112,42 +174,68 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         if bought_text and not entry.get("bought_text"):
             entry["bought_text"] = bought_text
 
-    def _walk(node: Any) -> None:
+    def _keys_for_node(node: dict[str, Any]) -> list[str]:
+        keys: list[str] = []
+        for k in ("productId", "product_id", "skuId", "sku_id", "wareMd5"):
+            val = str(node.get(k) or "").strip()
+            if val and val not in keys:
+                keys.append(val)
+        raw_id = str(node.get("id") or "").strip()
+        if raw_id.isdigit() and len(raw_id) >= 5 and raw_id not in keys:
+            keys.append(raw_id)
+        for u_key in ("url", "href", "link"):
+            u_val = node.get(u_key)
+            if isinstance(u_val, str):
+                for uid in extract_ids_from_url(u_val):
+                    if uid not in keys:
+                        keys.append(uid)
+        for t_key in ("title", "rawTitle", "name"):
+            t_val = node.get(t_key)
+            if isinstance(t_val, str) and len(t_val.strip()) >= 4:
+                t_norm = normalize_title_key(t_val)
+                if t_norm and t_norm not in keys:
+                    keys.append(t_norm)
+        return keys
+
+    def _walk(node: Any, parent_keys: list[str] | None = None) -> None:
         if isinstance(node, list):
             for item in node:
-                _walk(item)
+                _walk(item, parent_keys)
             return
         if not isinstance(node, dict):
             return
 
-        pid = str(node.get("productId") or node.get("product_id") or "").strip()
-        if pid.isdigit():
-            raw_brand = node.get("brand") or node.get("vendor") or node.get("manufacturer")
-            brand_name = ""
-            if isinstance(raw_brand, dict):
-                brand_name = str(raw_brand.get("name") or raw_brand.get("title") or "").strip()
-            elif isinstance(raw_brand, str):
-                brand_name = raw_brand.strip()
+        own_keys = _keys_for_node(node)
+        active_keys = own_keys or list(parent_keys or [])
 
-            raw_bought = None
-            for key in ("ordersCount", "boughtCount", "soldCount", "orders_count", "bought_count", "sold_count"):
-                if node.get(key) is not None:
-                    raw_bought = node.get(key)
-                    break
-            bought_text = str(node.get("boughtText") or node.get("bought_text") or node.get("ordersText") or "").strip()
-            bought_count = parse_bought_count(raw_bought if raw_bought is not None else bought_text)
-            if brand_name or bought_count or bought_text:
-                _merge(pid, brand=brand_name, bought_count=bought_count, bought_text=bought_text)
+        brand_name = _extract_brand_from_node(node)
+        bought_count, bought_text = _extract_bought_from_node(node)
+        if active_keys and (brand_name or bought_count or bought_text):
+            for k in active_keys:
+                _merge(k, brand=brand_name, bought_count=bought_count, bought_text=bought_text)
 
         for val in node.values():
             if isinstance(val, (dict, list)):
-                _walk(val)
+                _walk(val, active_keys)
 
-    for raw_json in re.findall(r"<script[^>]*>(.*?)</script>", page_html, re.IGNORECASE | re.DOTALL):
-        stripped = raw_json.strip()
-        if not stripped or ("{" not in stripped):
+    # 1. Разбор JSON из <script> и data-zone-data / data-apiary-patch / <noframes>
+    json_blobs: list[str] = []
+    json_blobs.extend(re.findall(r"<script[^>]*>(.*?)</script>", decoded, re.IGNORECASE | re.DOTALL))
+    json_blobs.extend(re.findall(r"<noframes[^>]*>(.*?)</noframes>", decoded, re.IGNORECASE | re.DOTALL))
+    json_blobs.extend(
+        re.findall(
+            r'data-(?:zone-data|apiary-patch|state)=["\'](\{.*?\})["\']',
+            decoded,
+            re.IGNORECASE | re.DOTALL,
+        )
+    )
+
+    markers = ("purchaseCount", "brandName", "vendorName", "ordersCount", "boughtCount", "soldCount", "productId")
+    for raw_blob in json_blobs:
+        stripped = raw_blob.strip()
+        if not stripped or "{" not in stripped:
             continue
-        if not any(marker in stripped for marker in ("ordersCount", "boughtCount", "soldCount", "купили", "productId")):
+        if not any(marker in stripped for marker in markers):
             continue
         for candidate in (stripped, stripped[stripped.find("{") : stripped.rfind("}") + 1]):
             if not candidate:
@@ -159,17 +247,95 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
             except Exception:
                 continue
 
-    # Фолбэк: текстовые упоминания "Более 1 тыс. купили" / "671 купили" рядом с productId в HTML
+    # 2. Оконный разбор JSON-фрагментов вокруг "purchaseCount" / "brandName" / "vendorName"
+    # Не выходим за границы текущего сниппета (</article> / соседнего productId), чтобы не смешивать соседние карточки
     for m in re.finditer(
-        r'"(?:productId|product_id)"\s*:\s*"?(\d{5,})"?[^\{\}]{0,600}?'
-        r'(?:"(?:ordersCount|boughtCount|soldCount)"\s*:\s*(\d+)|((?:более\s+)?\d+(?:[.,]\d+)?\s*(?:тыс\.?|[kк])?\s*купили))',
-        page_html,
-        re.IGNORECASE | re.DOTALL,
+        r'"(?:purchaseCount|ordersCount|boughtCount|soldCount|brandName|vendorName)"\s*:\s*"?([^",}\]]+)"?',
+        decoded,
     ):
-        pid, num_str, txt_str = m.group(1), m.group(2), m.group(3)
-        cnt = parse_bought_count(num_str or txt_str)
-        if cnt:
-            _merge(pid, bought_count=cnt, bought_text=(txt_str or "").strip())
+        left_bound = max(0, m.start() - 700)
+        right_bound = min(len(decoded), m.end() + 700)
+
+        prev_article = decoded.rfind("<article", left_bound, m.start())
+        if prev_article != -1:
+            left_bound = max(left_bound, prev_article)
+        next_article = decoded.find("</article>", m.end(), right_bound)
+        if next_article != -1:
+            right_bound = min(right_bound, next_article)
+
+        window = decoded[left_bound:right_bound]
+        rel_pos = m.start() - left_bound
+
+        # Находим ближайшие границы одного JSON-объекта без смешивания нескольких товаров
+        pids = list(re.finditer(r'"(?:productId|product_id|skuId|sku_id)"\s*:\s*"?(\d{5,})"?', window))
+        if len(pids) > 1:
+            # Оставляем только участок вокруг ближайшего к маркеру productId
+            nearest = min(pids, key=lambda pm: abs(pm.start() - rel_pos))
+            sorted_pids = sorted(pids, key=lambda pm: pm.start())
+            idx = sorted_pids.index(nearest)
+            seg_start = sorted_pids[idx - 1].end() if idx > 0 else 0
+            seg_end = sorted_pids[idx + 1].start() if idx + 1 < len(sorted_pids) else len(window)
+            window = window[seg_start:seg_end]
+
+        found_keys: list[str] = []
+        for km in re.finditer(
+            r'"(?:productId|product_id|skuId|sku_id|id)"\s*:\s*"?(\d{5,})"?',
+            window,
+        ):
+            if km.group(1) not in found_keys:
+                found_keys.append(km.group(1))
+        for wm in re.finditer(r'"wareMd5"\s*:\s*"([^"]+)"', window):
+            if wm.group(1) not in found_keys:
+                found_keys.append(wm.group(1))
+        for um in re.finditer(r'/(?:card|product--[^/]+)/(?:[^/"\'\s?]+/)?(\d{5,})', window):
+            if um.group(1) not in found_keys:
+                found_keys.append(um.group(1))
+        for tm in re.finditer(r'"(?:title|rawTitle|name)"\s*:\s*"([^"]{5,160})"', window):
+            t_norm = normalize_title_key(tm.group(1))
+            if t_norm and t_norm not in found_keys:
+                found_keys.append(t_norm)
+
+        if not found_keys:
+            continue
+
+        b_match = re.search(r'"(?:brandName|vendorName|brand|vendor)"\s*:\s*"([^"]{1,80})"', window)
+        p_match = re.search(r'"(?:purchaseCount|ordersCount|boughtCount|soldCount)"\s*:\s*"?(\d+)"?', window)
+        brand_val = b_match.group(1).strip() if b_match else ""
+        bought_val = parse_bought_count(p_match.group(1)) if p_match else None
+        if brand_val or bought_val:
+            for k in found_keys:
+                _merge(
+                    k,
+                    brand=brand_val,
+                    bought_count=bought_val,
+                    bought_text=f"{bought_val} купили" if bought_val else "",
+                )
+
+    # 3. DOM-фолбэк: видимые строки вида "Оценок: (2.2K) · 10.7K купили" / "· 499 купили" строго внутри своей карточки
+    for m_link in re.finditer(r'href=["\']([^"\']*/(?:card|product--[^/]+)/[^"\']+)["\']', decoded, re.IGNORECASE):
+        link_ids = extract_ids_from_url(m_link.group(1))
+        if not link_ids:
+            continue
+        dom_start = max(0, m_link.start() - 200)
+        dom_end = min(len(decoded), m_link.end() + 1200)
+        prev_art = decoded.rfind("<article", dom_start, m_link.start())
+        if prev_art != -1:
+            dom_start = prev_art
+        next_art = decoded.find("</article>", m_link.end(), dom_end)
+        if next_art != -1:
+            dom_end = next_art
+        dom_win = re.sub(r"<[^>]+>", " ", decoded[dom_start:dom_end])
+        dom_win = re.sub(r"\s+", " ", dom_win)
+        m_bought = re.search(
+            r"(?:·|\b)\s*((?:более\s+)?\d+(?:[.,]\d+)?\s*(?:тыс\.?|[kк])?\s*купили)",
+            dom_win,
+            re.IGNORECASE,
+        )
+        if m_bought:
+            cnt = parse_bought_count(m_bought.group(1))
+            if cnt:
+                for pid in link_ids:
+                    _merge(pid, bought_count=cnt, bought_text=m_bought.group(1).strip())
 
     return extras
 

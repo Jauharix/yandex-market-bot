@@ -463,3 +463,72 @@ async def test_search_session_injects_region_id_213_and_parses_bought_and_brand(
     assert cands[0].brand == "Anker"
     assert cands[0].bought_count == 1500
     assert cands[0].bought_text == "1500 купили"
+
+
+async def test_real_ssr_escaped_html_purchase_count_brand_name_and_dom_linking() -> None:
+    from card_renderer import _format_rating_meta, _split_brand_and_title, render_product_card
+    from deal_finder import search_yandex_deals
+
+    # Реальный фрагмент выдачи ЯМ: экранированный JSON (&quot;) в data-zone-data + DOM-строка
+    real_dump_html = """
+    <html><body>
+      <article data-zone-name="snippet-card" data-zone-data="{&quot;productId&quot;:&quot;1038495612&quot;,&quot;brandName&quot;:&quot;Ridberg&quot;,&quot;purchaseCount&quot;:&quot;10702&quot;,&quot;title&quot;:&quot;Электрический чайник Ridberg RK-1701&quot;}">
+        <a href="/card/elektricheskii-chainik-ridberg-rk-1701/1038495612">Электрический чайник Ridberg RK-1701</a>
+        <span>Оценок: (2.2K) · 10.7K купили</span>
+      </article>
+      <article data-zone-name="snippet-card">
+        <a href="/card/kofemolka-elektricheskaya/998811223">Кофемолка электрическая</a>
+        <span>Оценок: (410) · 499 купили</span>
+      </article>
+    </body></html>
+    """
+
+    cfg = make_config()
+
+    async def fake_search(q: str, **kwargs):
+        return {
+            "items": [
+                {
+                    "product_id": "1038495612",
+                    "title": "Электрический чайник Ridberg RK-1701",
+                    "price_rub": 1890.0,
+                    "price_old_rub": 2990.0,
+                    "rating": 4.9,
+                    "rating_count": 2200,
+                    "url": "https://market.yandex.ru/card/elektricheskii-chainik-ridberg-rk-1701/1038495612",
+                    "image": "https://avatars.mds.yandex.net/kettle.jpg",
+                },
+                {
+                    # Связывание по числовому ID из ссылки и DOM-тексту без JSON
+                    "product_id": "",
+                    "title": "Кофемолка электрическая",
+                    "price_rub": 1290.0,
+                    "rating": 4.7,
+                    "rating_count": 410,
+                    "url": "https://market.yandex.ru/card/kofemolka-elektricheskaya/998811223",
+                },
+            ]
+        }
+
+    cands = await search_yandex_deals("чайник", cfg, search_fn=fake_search, html_pages=[real_dump_html])
+    assert len(cands) == 2
+
+    kettle = cands[0]
+    assert kettle.brand == "Ridberg"
+    assert kettle.bought_count == 10702
+
+    info = kettle.as_post_info()
+    brand_prefix, clean_title = _split_brand_and_title(info)
+    assert brand_prefix == "RIDBERG"
+    assert "Электрический чайник" in clean_title
+    rating, meta = _format_rating_meta(info)
+    assert rating == 4.9
+    assert meta == "4.9 (2.2K) · 10.7K купили"
+
+    card_bytes = render_product_card(info, [_png_bytes()])
+    assert card_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+    grinder = cands[1]
+    assert grinder.bought_count == 499
+    _, grinder_meta = _format_rating_meta(grinder.as_post_info())
+    assert grinder_meta == "4.7 (410) · 499 купили"
