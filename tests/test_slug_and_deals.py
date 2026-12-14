@@ -389,3 +389,77 @@ def test_post_window_msk() -> None:
     assert is_within_post_window(datetime(2026, 12, 14, 21, 59, tzinfo=tz), "09:00", "22:00") is True
     assert is_within_post_window(datetime(2026, 12, 14, 22, 0, tzinfo=tz), "09:00", "22:00") is False
     assert is_within_post_window(datetime(2026, 12, 14, 8, 59, tzinfo=tz), "09:00", "22:00") is False
+
+
+def test_parse_bought_count_and_extract_search_extras_from_html() -> None:
+    from scraper import extract_search_extras_from_html, parse_bought_count
+
+    assert parse_bought_count(671) == 671
+    assert parse_bought_count("671 купили") == 671
+    assert parse_bought_count("1,5K купили") == 1500
+    assert parse_bought_count("Более 1 тыс. купили") == 1000
+    assert parse_bought_count("") is None
+
+    search_html = """
+    <html><body>
+    <script type="application/json">
+    {"widgets":{"search":[{"productId":"777888","brand":{"name":"Logitech"},"ordersCount":671}]}}
+    </script>
+    </body></html>
+    """
+    extras = extract_search_extras_from_html(search_html)
+    assert extras["777888"]["brand"] == "Logitech"
+    assert extras["777888"]["bought_count"] == 671
+
+
+async def test_search_session_injects_region_id_213_and_parses_bought_and_brand(monkeypatch) -> None:
+    import yandex_connector.server as ys
+    from deal_finder import _yandex_search_session, search_yandex_deals
+
+    seen_urls: list[str] = []
+    seen_cookies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_cookies.append(request.headers.get("cookie", ""))
+        return httpx.Response(
+            200,
+            text='<html><script type="application/json">{"productId":"555000","brand":"Anker","ordersCount":1500}</script></html>',
+        )
+
+    def fake_build_client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(ys, "build_client", fake_build_client)
+
+    captured: list[str] = []
+    with _yandex_search_session(region_id=213, html_sink=captured):
+        client = ys.build_client()
+        async with client:
+            await client.get("https://market.yandex.ru/search?text=gan")
+
+    assert len(seen_urls) == 1
+    assert "lr=213" in seen_urls[0]
+    assert "yandex_gid=213" in seen_cookies[0]
+
+    cfg = make_config()
+
+    async def fake_search(q: str, **kwargs):
+        return {
+            "items": [
+                {
+                    "product_id": "555000",
+                    "title": "Зарядное устройство 65W",
+                    "price_rub": 1590.0,
+                    "rating": 4.9,
+                    "rating_count": 400,
+                    "url": "https://market.yandex.ru/product--gan/555000",
+                }
+            ]
+        }
+
+    cands = await search_yandex_deals("gan", cfg, search_fn=fake_search, html_pages=captured)
+    assert len(cands) == 1
+    assert cands[0].brand == "Anker"
+    assert cands[0].bought_count == 1500
+    assert cands[0].bought_text == "1500 купили"

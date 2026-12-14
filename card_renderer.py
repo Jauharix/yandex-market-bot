@@ -26,6 +26,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from outbound_http import async_client
+from scraper import parse_bought_count
 
 logger = logging.getLogger("yanmarket_bot.card_renderer")
 
@@ -282,17 +283,15 @@ def _format_rating_meta(product: dict[str, Any]) -> tuple[float | None, str]:
             reviews_num = 0
 
     bought_raw = re.sub(r"\s+", " ", str(product.get("bought_text") or "").strip())
+    bought_num = parse_bought_count(product.get("bought_count"))
+    if bought_num is None and bought_raw and bought_raw.lower() != "none":
+        bought_num = parse_bought_count(bought_raw)
+
     bought_clean = ""
-    if bought_raw and bought_raw.lower() != "none":
-        m_num = re.search(r"(\d[\d\s]*)", bought_raw)
-        if m_num and "k" not in bought_raw.lower():
-            try:
-                num = int(m_num.group(1).replace(" ", ""))
-                bought_clean = f"{format_compact_count(num)} купили"
-            except ValueError:
-                bought_clean = bought_raw
-        else:
-            bought_clean = bought_raw
+    if bought_num is not None and bought_num > 0:
+        bought_clean = f"{format_compact_count(bought_num)} купили"
+    elif bought_raw and bought_raw.lower() != "none":
+        bought_clean = bought_raw
 
     parts: list[str] = []
     if rating_val is not None:
@@ -419,7 +418,14 @@ def render_product_card(
         base.alpha_composite(slot_1, (pad, pad))
         base.alpha_composite(slot_2, (pad + left_w + photo_gap, pad))
     elif len(decoded_imgs) == 1:
-        slot_1 = _fit_photo_slot(decoded_imgs[0], (content_width, photo_height), radius=radius, right_rounded=True)
+        # Плотный cover-кроп по всей ширине верхней области карточки (без белых полос по бокам)
+        slot_1 = _fit_photo_slot(
+            decoded_imgs[0],
+            (content_width, photo_height),
+            radius=radius,
+            right_rounded=True,
+            crop_to_fill=True,
+        )
         base.alpha_composite(slot_1, (pad, pad))
 
     # Нижний текстовый блок на чистом белом фоне

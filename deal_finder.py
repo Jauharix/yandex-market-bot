@@ -20,12 +20,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
 
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
 import httpx
 
 from config import Config
 from db import Database
 from market_research import _as_float, _get, best_offer
-from scraper import is_stub_title
+from scraper import extract_search_extras_from_html, is_stub_title, parse_bought_count
 from yandex_affiliate import YandexAffiliateClient, normalize_market_url
 
 logger = logging.getLogger("yanmarket_bot.deal_finder")
@@ -57,6 +59,7 @@ class DealCandidate:
     discount_pct: float = 0.0
     rating: float = 0.0
     reviews_count: int = 0
+    bought_count: int | None = None
     bought_text: str = ""
     images: list[str] = field(default_factory=list)
     wb_price: float | None = None
@@ -81,6 +84,7 @@ class DealCandidate:
             "ozon_price": int(round(self.ozon_price)) if self.ozon_price else None,
             "rating": self.rating,
             "reviews_count": self.reviews_count,
+            "bought_count": self.bought_count,
             "bought_text": self.bought_text,
             "promo_code": promo_code,
             "photo_url": self.images[0] if self.images else "",
@@ -138,18 +142,26 @@ def _extract_images(item: Any) -> list[str]:
     return urls[:2]
 
 
-def _extract_bought_text(item: Any) -> str:
-    direct = str(_get(item, "bought_text") or _get(item, "orders_text") or "").strip()
-    if direct and direct.lower() != "none":
-        return direct
-    orders = _get(item, "orders_count") or _get(item, "bought_count")
-    try:
-        num = int(float(orders))
-        if num > 0:
-            return f"{num} купили"
-    except (TypeError, ValueError):
-        pass
-    return ""
+def _extract_bought_info(item: Any) -> tuple[int | None, str]:
+    direct = str(
+        _get(item, "bought_text")
+        or _get(item, "boughtText")
+        or _get(item, "orders_text")
+        or _get(item, "ordersText")
+        or ""
+    ).strip()
+    if direct.lower() == "none":
+        direct = ""
+    raw_num = None
+    for key in ("ordersCount", "boughtCount", "soldCount", "orders_count", "bought_count", "sold_count"):
+        val = _get(item, key)
+        if val is not None:
+            raw_num = val
+            break
+    count = parse_bought_count(raw_num if raw_num is not None else direct)
+    if count and not direct:
+        direct = f"{count} купили"
+    return count, direct
 
 
 def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") -> DealCandidate | None:
@@ -190,7 +202,13 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
     if not norm_key:
         norm_key = f"ym:title:{title.lower()[:64]}"
 
-    brand = str(_get(item, "brand") or _get(item, "vendor") or "").strip()
+    raw_brand = _get(item, "brand") or _get(item, "vendor") or _get(item, "manufacturer") or ""
+    if isinstance(raw_brand, dict):
+        brand = str(raw_brand.get("name") or raw_brand.get("title") or "").strip()
+    else:
+        brand = str(raw_brand).strip()
+
+    bought_count, bought_text = _extract_bought_info(item)
 
     return DealCandidate(
         product_id=product_id,
@@ -203,7 +221,8 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
         discount_pct=discount_pct,
         rating=rating,
         reviews_count=reviews_count,
-        bought_text=_extract_bought_text(item),
+        bought_count=bought_count,
+        bought_text=bought_text,
         images=_extract_images(item),
         category=category,
         query=query,
@@ -340,9 +359,24 @@ async def enrich_with_affiliate(
     return candidate, True
 
 
+def _inject_region_lr(url_str: str, region_id: int) -> str:
+    parsed = urlparse(url_str)
+    if "market.yandex." not in (parsed.hostname or "").lower():
+        return url_str
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if "lr" in qs:
+        return url_str
+    qs["lr"] = [str(region_id)]
+    new_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
+
+
 @contextlib.contextmanager
-def _reuse_yandex_cookies() -> Iterator[None]:
-    """Переиспользует cookies в httpx-клиентах yandex_connector на время цикла (меньше 302)."""
+def _yandex_search_session(
+    region_id: int = 213,
+    html_sink: list[str] | None = None,
+) -> Iterator[None]:
+    """Переиспользует cookies в yandex_connector, фиксирует регион (lr / yandex_gid) и собирает уже загруженный HTML."""
     try:
         import yandex_connector.server as ys
     except ImportError:
@@ -355,17 +389,69 @@ def _reuse_yandex_cookies() -> Iterator[None]:
         return
 
     jar = httpx.Cookies()
+    jar.set("yandex_gid", str(region_id), domain=".yandex.ru", path="/")
 
-    def build_with_cookies(**kwargs: Any) -> httpx.AsyncClient:
-        client = original_build(**kwargs)
+    def build_with_session(**kwargs: Any) -> httpx.AsyncClient:
+        headers = dict(kwargs.pop("headers", None) or {})
+        headers.setdefault("Cookie", f"yandex_gid={region_id}")
+        client = original_build(headers=headers, **kwargs)
         client.cookies = jar
+        orig_send = client.send
+
+        async def wrapped_send(request: httpx.Request, **send_kwargs: Any) -> httpx.Response:
+            target_url = _inject_region_lr(str(request.url), region_id)
+            if target_url != str(request.url):
+                request = httpx.Request(
+                    method=request.method,
+                    url=target_url,
+                    headers=request.headers,
+                    content=request.content,
+                )
+            resp = await orig_send(request, **send_kwargs)
+            if html_sink is not None and resp.status_code == 200 and "/search" in str(request.url):
+                try:
+                    html_sink.append(resp.text)
+                except Exception:
+                    pass
+            return resp
+
+        client.send = wrapped_send  # type: ignore[method-assign]
         return client
 
-    ys.build_client = build_with_cookies
+    ys.build_client = build_with_session
     try:
         yield
     finally:
         ys.build_client = original_build
+
+
+_reuse_yandex_cookies = _yandex_search_session
+
+
+def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -> None:
+    if not candidates or not html_pages:
+        return
+    extras_by_pid: dict[str, dict[str, Any]] = {}
+    for page_html in html_pages:
+        for pid, info in extract_search_extras_from_html(page_html).items():
+            target = extras_by_pid.setdefault(pid, {})
+            for k, v in info.items():
+                if v and not target.get(k):
+                    target[k] = v
+
+    for cand in candidates:
+        pid = cand.product_id
+        if not pid or pid not in extras_by_pid:
+            continue
+        info = extras_by_pid[pid]
+        if not cand.brand and info.get("brand"):
+            cand.brand = str(info["brand"])
+        if cand.bought_count is None and info.get("bought_count"):
+            cand.bought_count = int(info["bought_count"])
+        if not cand.bought_text and info.get("bought_text"):
+            cand.bought_text = str(info["bought_text"])
+        elif cand.bought_count and not cand.bought_text:
+            cand.bought_text = f"{cand.bought_count} купили"
 
 
 async def search_yandex_deals(
@@ -374,6 +460,7 @@ async def search_yandex_deals(
     *,
     category: str = "",
     search_fn: SearchFn | None = None,
+    html_pages: list[str] | None = None,
 ) -> list[DealCandidate]:
     """Вызывает yandex_search из ru-marketplace-mcp (in-process, read-only)."""
     if search_fn is None:
@@ -398,6 +485,12 @@ async def search_yandex_deals(
         cand = _parse_item_to_candidate(item, category=category, query=query)
         if cand is not None:
             candidates.append(cand)
+
+    raw_html = str(_get(raw, "html", "") or "")
+    pages = list(html_pages or [])
+    if raw_html:
+        pages.append(raw_html)
+    _apply_html_extras(candidates, pages)
     return candidates
 
 
@@ -482,13 +575,23 @@ async def find_best_deals(
 
     seen_in_run: set[str] = set()
     verified: list[DealCandidate] = []
+    region_id = getattr(config, "yandex_region_id", 213)
+    captured_html: list[str] = []
 
-    with _reuse_yandex_cookies():
+    with _yandex_search_session(region_id=region_id, html_sink=captured_html):
         for cat_name, query in pairs:
             if len(verified) >= limit:
                 break
 
-            items = await search_yandex_deals(query, config, category=cat_name, search_fn=search_fn)
+            start_idx = len(captured_html)
+            items = await search_yandex_deals(
+                query,
+                config,
+                category=cat_name,
+                search_fn=search_fn,
+            )
+            if len(captured_html) > start_idx:
+                _apply_html_extras(items, captured_html[start_idx:])
             query_candidates: list[DealCandidate] = []
             for cand in items:
                 if cand.normalized_key in seen_in_run:

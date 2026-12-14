@@ -185,6 +185,14 @@ def _normalize_photo_url(value: Any) -> str:
     return url
 
 
+def normalize_is_use_discount(value: str | None) -> str:
+    """Нормализует флаг isUseDiscount: по умолчанию 'false' (полная выплата партнёру)."""
+    raw = (value or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return "true"
+    return "false"
+
+
 def _extract_numeric(value: Any) -> float | None:
     if value is None or value == "":
         return None
@@ -382,9 +390,7 @@ class YandexAffiliateClient:
         if effective_erid:
             params["erid"] = effective_erid
 
-        discount_flag = self.is_use_discount.strip().lower()
-        if discount_flag in ("true", "false"):
-            params["isUseDiscount"] = discount_flag
+        params["isUseDiscount"] = normalize_is_use_discount(self.is_use_discount)
 
         headers = {
             "Authorization": f"OAuth {self.token}",

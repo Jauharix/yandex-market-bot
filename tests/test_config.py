@@ -40,6 +40,8 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     assert cfg.max_discount_pct == 70.0
     assert cfg.min_promise_rub == 50.0
     assert cfg.deal_min_price == 1000
+    assert cfg.yandex_is_use_discount == "false"
+    assert cfg.yandex_region_id == 213
 
 
 def test_load_config_openai_compat_keys(monkeypatch) -> None:

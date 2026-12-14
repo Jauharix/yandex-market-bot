@@ -63,9 +63,10 @@ def test_render_mobile_card_single_photo_rgba_and_hidden_fields() -> None:
         "reviews_count": 0,
         "bought_text": None,
     }
+    # Широкое фото (800x200) в режиме cover должно полностью заполнить верхний слот без белых полос по бокам
     raw = render_product_card(
         product,
-        [_img_bytes((120, 180, 90), mode="RGBA")],
+        [_img_bytes((35, 140, 210), size=(800, 200), mode="RGBA")],
         output_format="JPEG",
     )
     assert raw[:2] == b"\xff\xd8"
@@ -73,6 +74,30 @@ def test_render_mobile_card_single_photo_rgba_and_hidden_fields() -> None:
         assert img.format == "JPEG"
         assert img.width == 840
         assert img.getpixel((2, 2)) == (255, 255, 255)
+        # Левый и правый края внутри фото-слота (y=400, x=24 и x=815) закрашены цветом фото, не белые
+        left_px = img.getpixel((24, 400))
+        right_px = img.getpixel((815, 400))
+        assert left_px[0] < 100 and left_px[2] > 150
+        assert right_px[0] < 100 and right_px[2] > 150
+
+
+def test_rating_meta_formats_bought_count_and_hides_missing_without_dot() -> None:
+    from card_renderer import _format_rating_meta, _split_brand_and_title
+
+    brand, title = _split_brand_and_title({"brand": "Xiaomi", "title": "Умная лампа Mi LED"})
+    assert brand == "XIAOMI" and title == "Умная лампа Mi LED"
+
+    rating, meta = _format_rating_meta({"rating": 4.8, "reviews_count": 2900, "bought_count": 671})
+    assert rating == 4.8
+    assert meta == "4.8 (2.9K) · 671 купили"
+
+    rating2, meta2 = _format_rating_meta({"rating": 4.8, "reviews_count": 2900, "bought_text": "Более 1,5 тыс. купили"})
+    assert rating2 == 4.8
+    assert meta2 == "4.8 (2.9K) · 1.5K купили"
+
+    _, meta_empty = _format_rating_meta({"rating": 4.7, "reviews_count": 120, "bought_count": None, "bought_text": ""})
+    assert meta_empty == "4.7 (120)"
+    assert "·" not in meta_empty
 
 
 def test_save_card_image_writes_file(tmp_path: Path) -> None:

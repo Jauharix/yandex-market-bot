@@ -84,6 +84,7 @@ class Config:
     auto_publish: bool = False
     auto_search_interval_minutes: int = 120
     direct_image_download: bool = True
+    yandex_region_id: int = 213
 
     @property
     def resolved_llm_model(self) -> str:
@@ -185,7 +186,8 @@ def load_config() -> Config:
         yandex_clid=_env("YANDEX_CLID"),
         yandex_vid=_env("YANDEX_VID"),
         yandex_default_erid=_env("YANDEX_DEFAULT_ERID"),
-        yandex_is_use_discount=_env("YANDEX_IS_USE_DISCOUNT"),
+        yandex_is_use_discount=_env("YANDEX_IS_USE_DISCOUNT", "false"),
+        yandex_region_id=_env_int("YANDEX_REGION_ID", 213, 1),
         ad_label_template=_env(
             "AD_LABEL_TEMPLATE",
             "Реклама. ООО «Яндекс Маркет», ИНН 9704254424. erid: {erid}",

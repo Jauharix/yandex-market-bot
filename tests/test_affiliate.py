@@ -152,3 +152,21 @@ def test_normalize_market_url_dedup(url: str, expected: str) -> None:
 
 def test_normalize_market_url_handles_empty() -> None:
     assert normalize_market_url("") == ""
+
+
+async def test_is_use_discount_defaults_to_false_and_normalizes_values() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params.get("isUseDiscount", ""))
+        return httpx.Response(200, json=_link_payload("https://ya.cc/ABC123"))
+
+    # По умолчанию ("") и при "0" / "false" передаётся "false" (полная реферальная выплата)
+    for raw_flag, expected in (("", "false"), ("0", "false"), ("false", "false"), ("1", "true"), ("true", "true")):
+        seen.clear()
+        client = YandexAffiliateClient(
+            _api_config(yandex_is_use_discount=raw_flag),
+            client_factory=mock_factory(handler),
+        )
+        await client.create_link(MARKET_URL)
+        assert seen == [expected]
