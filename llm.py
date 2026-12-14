@@ -759,6 +759,13 @@ async def generate_or_template(
     regenerate: bool = False,
 ) -> tuple[GeneratedContent, bool]:
     """Возвращает (контент, использован_ли_шаблон). Никогда не роняет воронку."""
+    if not getattr(config, "llm_enabled", False):
+        return build_template_content(
+            product_info, affiliate_url, erid,
+            config.ad_label_template, config.ad_label_no_erid,
+            regenerate, style=config.post_style,
+            show_ad_footer=config.show_ad_footer,
+        ), True
     try:
         return await client.generate_content(
             product_info=product_info,

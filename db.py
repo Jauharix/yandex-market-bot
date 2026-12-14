@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 
 ALLOWED_POST_FIELDS = frozenset(
@@ -150,6 +151,25 @@ class Database:
                     conn.execute(f"ALTER TABLE posts ADD COLUMN {name} {ddl}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_norm_key ON posts(normalized_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_at)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS seen_products (
+                    normalized_key TEXT PRIMARY KEY,
+                    product_id TEXT DEFAULT '',
+                    title TEXT DEFAULT '',
+                    last_seen_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             conn.commit()
 
     def find_duplicates(self, normalized_key: str) -> list[dict[str, Any]]:
@@ -311,3 +331,100 @@ class Database:
                 if r["status"] == "published" and r["affiliate_url"]
             ],
         }
+
+    # --- Дедупликация товаров (seen_products) и настройки (settings) ---
+
+    def is_product_seen(self, normalized_key: str, *, days: int = 7) -> bool:
+        """True, если товар уже проверялся или постился за последние `days` дней."""
+        key = (normalized_key or "").strip()
+        if not key:
+            return False
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, days))).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            seen_row = conn.execute(
+                "SELECT last_seen_at FROM seen_products WHERE normalized_key = ?",
+                (key,),
+            ).fetchone()
+            if seen_row and str(seen_row["last_seen_at"] or "") >= cutoff:
+                return True
+            post_row = conn.execute(
+                """
+                SELECT created_at FROM posts
+                WHERE normalized_key = ? AND status != 'cancelled' AND created_at >= ?
+                LIMIT 1
+                """,
+                (key, cutoff),
+            ).fetchone()
+            return post_row is not None
+
+    def mark_product_seen(
+        self,
+        normalized_key: str,
+        *,
+        product_id: str = "",
+        title: str = "",
+        seen_at_iso: str | None = None,
+    ) -> None:
+        key = (normalized_key or "").strip()
+        if not key:
+            return
+        ts = seen_at_iso or utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO seen_products (normalized_key, product_id, title, last_seen_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(normalized_key) DO UPDATE SET
+                    product_id = COALESCE(NULLIF(excluded.product_id, ''), seen_products.product_id),
+                    title = COALESCE(NULLIF(excluded.title, ''), seen_products.title),
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (key, product_id, title, ts),
+            )
+            conn.commit()
+
+    def count_seen_products(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM seen_products").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def count_published_today(self, tz_name: str = "Europe/Moscow") -> int:
+        """Считает количество постов, опубликованных с начала текущих суток в `tz_name`."""
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = timezone.utc
+        now_local = datetime.now(tz)
+        start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_utc_iso = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM posts
+                WHERE status = 'published' AND published_at IS NOT NULL AND published_at >= ?
+                """,
+                (start_utc_iso,),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+            conn.commit()

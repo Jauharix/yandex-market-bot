@@ -38,15 +38,115 @@ def attach_partner_link(text: str, url: str) -> str:
         return text
     body = text or ""
     safe = html.escape(url.strip(), quote=True)
-    link = f'<a href="{safe}">Смотреть на Яндекс Маркете →</a>'
     lines = body.split("\n")
     for index, line in enumerate(lines):
         if line.strip() == "Яндекс Маркет":  # только строка-заглушка, не заголовок карточки
-            lines[index] = link
+            lines[index] = f'<a href="{safe}">Смотреть на Яндекс Маркете →</a>'
             return "\n".join(lines)
-    if "<a href=" in body:
+        if line.strip() == "Ссылка появится здесь":
+            lines[index] = safe
+            return "\n".join(lines)
+    if "<a href=" in body or safe in body or url.strip() in body:
         return body
-    return f"{body}\n{link}"
+    return f"{body}\n{safe}"
+
+
+def _parse_int_price(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        num = int(round(float(value)))
+        return num if num > 0 else None
+    text = re.sub(r"[^\d.,]", "", str(value).replace("\u00a0", "").replace(" ", ""))
+    if not text:
+        return None
+    text = text.replace(",", ".")
+    try:
+        num = int(round(float(text)))
+        return num if num > 0 else None
+    except ValueError:
+        return None
+
+
+def build_cozy_caption(
+    product_info: dict[str, Any],
+    affiliate_url: str,
+    erid: str = "",
+    ad_label_template: str = "",
+    ad_label_no_erid: str = "",
+    *,
+    show_erid: bool = False,
+) -> str:
+    """Строго минималистичный caption поста (стиль COZY SALE).
+
+    Формат:
+      1) "{OLD_PRICE} > {NEW_PRICE}" (или "{NEW_PRICE} ₽", если старой цены нет)
+      2) Опционально: "WB: {WB_PRICE} · Ozon: {OZON_PRICE}" (только площадки дороже ЯМ)
+      3) Опционально: "Промокод: <code>{PROMO_CODE}</code>"
+      4) Чистая реферальная ссылка "{REF_URL}"
+      5) Опционально (только при show_erid=True): маркировка erid
+    """
+    new_price = _parse_int_price(product_info.get("price"))
+    old_price = _parse_int_price(product_info.get("old_price"))
+    wb_price = _parse_int_price(product_info.get("wb_price"))
+    ozon_price = _parse_int_price(product_info.get("ozon_price"))
+
+    if new_price is not None and old_price is not None and old_price > new_price:
+        lines = [f"{old_price} > {new_price}"]
+    elif new_price is not None:
+        lines = [f"{new_price} ₽"]
+    else:
+        raw_price = str(product_info.get("price") or "").strip()
+        lines = [html.escape(raw_price)] if raw_price else ["Цена в карточке"]
+
+    competitors: list[str] = []
+    if wb_price is not None and (new_price is None or wb_price > new_price):
+        competitors.append(f"WB: {wb_price}")
+    if ozon_price is not None and (new_price is None or ozon_price > new_price):
+        competitors.append(f"Ozon: {ozon_price}")
+    if competitors:
+        lines.append(" · ".join(competitors))
+
+    promo = str(product_info.get("promo_code") or "").strip()
+    if promo:
+        lines.append(f"Промокод: <code>{html.escape(promo)}</code>")
+
+    clean_url = (affiliate_url or "").strip()
+    lines.append(html.escape(clean_url, quote=True) if clean_url else "Ссылка появится здесь")
+
+    if show_erid:
+        label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
+        if label:
+            lines.append(f"<i>{html.escape(label)}</i>")
+
+    return "\n".join(lines)
+
+
+def build_cozy_content(
+    product_info: dict[str, Any],
+    affiliate_url: str,
+    erid: str = "",
+    ad_label_template: str = "",
+    ad_label_no_erid: str = "",
+    *,
+    show_erid: bool = False,
+    regenerate: bool = False,
+) -> GeneratedContent:
+    """Обёртка над build_cozy_caption для совместимости с GeneratedContent."""
+    post_text = build_cozy_caption(
+        product_info,
+        affiliate_url,
+        erid,
+        ad_label_template,
+        ad_label_no_erid,
+        show_erid=show_erid,
+    )
+    title = short_title(str(product_info.get("title") or ""))
+    return GeneratedContent(
+        post_text=post_text,
+        video_script={"source": "cozy", "title": title},
+        raw_json={"source": "cozy", "style": "cozy_sale", "regenerate": regenerate},
+    )
 
 
 def build_minimal_post(

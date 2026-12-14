@@ -20,6 +20,25 @@ CAPTCHA_MARKERS = (
     "доступ ограничен",
 )
 
+STUB_TITLES = frozenset(
+    {
+        "яндекс маркет",
+        "яндекс.маркет",
+        "yandex market",
+        "маркет",
+        "ой!",
+        "вы не робот",
+        "проверка браузера",
+    }
+)
+
+
+def is_stub_title(title: str) -> bool:
+    clean = re.sub(r"\s+", " ", (title or "").strip()).lower()
+    if not clean:
+        return True
+    return clean in STUB_TITLES
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -168,6 +187,8 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
     title = ld.get("title") or og_title or html_title
     # Отрезаем хвост вида " — купить по выгодной цене на Яндекс Маркете"
     title = re.sub(r"\s*[—|-]\s*купить.*яндекс\s*маркет.*$", "", title, flags=re.IGNORECASE).strip()
+    if is_stub_title(title):
+        title = ""
 
     description = ld.get("description") or og_desc or meta_desc
     photo_url = ld.get("photo_url") or og_image
@@ -180,11 +201,11 @@ async def scrape_product(url: str, timeout: float = 12.0) -> ScrapedProduct:
         if price_meta:
             price = f"{price_meta} ₽"
 
-    if not title and not description:
+    if not title and (not description or not price):
         return ScrapedProduct(
             blocked=True,
             resolved_url=str(resp.url),
-            error="Не удалось извлечь данные товара из HTML",
+            error="Страница отдала заглушку вместо карточки товара",
         )
 
     return ScrapedProduct(

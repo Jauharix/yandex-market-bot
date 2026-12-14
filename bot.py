@@ -7,12 +7,13 @@ import html
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 import httpx
-from outbound_http import async_client
+from outbound_http import async_client, proxy_active, proxy_url
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
@@ -22,6 +23,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -31,8 +33,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from alerts import notify_admin
+from card_renderer import download_product_images, render_product_card, save_card_image
 from config import Config, load_config
 from db import Database, utc_after_minutes, utc_now_iso
+from deal_finder import DealCandidate, find_best_deals
 from digest import build_digest_text, send_daily_digest
 from llm import (
     LLMClient,
@@ -58,7 +62,7 @@ from monetization import (
     replace_affiliate_url,
 )
 from partner_link import resolve_partner_link
-from postcard import attach_partner_link, build_minimal_content
+from postcard import attach_partner_link, build_cozy_content, build_minimal_content
 from publishing import publish_post
 from scraper import scrape_product
 from yandex_affiliate import (
@@ -178,7 +182,7 @@ def build_preview_keyboard(post_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Опубликовать сейчас",
+                    text="✅ Опубликовать в канал",
                     callback_data=f"pub:{post_id}",
                 )
             ],
@@ -190,7 +194,7 @@ def build_preview_keyboard(post_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🔄 Перегенерировать текст",
+                    text="🔄 Обновить карточку",
                     callback_data=f"regen:{post_id}",
                 ),
                 InlineKeyboardButton(
@@ -206,18 +210,135 @@ def build_preview_keyboard(post_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🎬 Экспортировать сценарий для видео (.json)",
-                    callback_data=f"export:{post_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
                     text="❌ Отмена",
                     callback_data=f"cancel:{post_id}",
                 )
             ],
         ]
     )
+
+
+def _cards_dir(config: Config) -> str:
+    return str(Path(config.db_path).parent / "cards")
+
+
+def _active_promo(db: Database, config: Config) -> str:
+    stored = db.get_setting("active_promo", "").strip()
+    if stored == "__NONE__":
+        return ""
+    return stored or config.default_promo_code
+
+
+def _effective_show_erid(config: Config) -> bool:
+    return bool(config.show_erid or config.show_ad_footer)
+
+
+def is_within_post_window(
+    now_local: datetime,
+    start_hhmm: str = "09:00",
+    end_hhmm: str = "22:00",
+) -> bool:
+    """Проверяет, попадает ли локальное время в рабочее окно [start, end)."""
+    def _parse(val: str, fallback: dt_time) -> dt_time:
+        try:
+            hh, mm = val.strip().split(":", 1)
+            return dt_time(int(hh), int(mm))
+        except Exception:
+            return fallback
+
+    start_t = _parse(start_hhmm, dt_time(9, 0))
+    end_t = _parse(end_hhmm, dt_time(22, 0))
+    current_t = now_local.time().replace(second=0, microsecond=0)
+    if start_t <= end_t:
+        return start_t <= current_t < end_t
+    return current_t >= start_t or current_t < end_t
+
+
+async def build_and_render_cozy_post(
+    db: Database,
+    config: Config,
+    affiliate: YandexAffiliateClient,
+    product_info: dict[str, Any],
+    *,
+    original_url: str,
+    normalized_key: str,
+    affiliate_url: str = "",
+    erid: str = "",
+    price_check_status: str = "",
+    verified_discount_pct: float = 0.0,
+    user_note: str = "",
+    status: str = "draft",
+) -> int:
+    """Собирает COZY-карточку (Pillow + минималистичный caption) и сохраняет в БД."""
+    promo = str(product_info.get("promo_code") or "").strip() or _active_promo(db, config)
+    info = dict(product_info)
+    info["promo_code"] = promo
+
+    chosen_url = (affiliate_url or "").strip()
+    resolved_erid = (erid or config.yandex_default_erid).strip()
+    if not chosen_url and original_url.startswith("http"):
+        chosen_url, resolved_erid, _ = await affiliate.safe_create_link(original_url, erid=resolved_erid)
+    elif chosen_url and affiliate.is_configured and not (
+        "/cc/" in chosen_url and extract_erid_from_url(chosen_url)
+    ):
+        # Если пришла чужая /cc/-ссылка или обычная ссылка, а свой API настроен — перебиваем
+        if original_url.startswith("http") and chosen_url != original_url:
+            pass
+    if not chosen_url:
+        chosen_url = original_url
+
+    show_erid = _effective_show_erid(config)
+    content = build_cozy_content(
+        info,
+        chosen_url,
+        resolved_erid,
+        config.ad_label_template,
+        config.ad_label_no_erid,
+        show_erid=show_erid,
+    )
+
+    image_urls = list(info.get("images") or [])
+    if not image_urls and info.get("photo_url"):
+        image_urls = [str(info["photo_url"])]
+    if not image_urls and info.get("photo_ref") and str(info["photo_ref"]).startswith("http"):
+        image_urls = [str(info["photo_ref"])]
+
+    photo_ref = str(info.get("photo_ref") or info.get("photo_url") or "")
+    try:
+        downloaded = await download_product_images(image_urls, max_images=2)
+        if downloaded or info.get("title"):
+            card_bytes = render_product_card(info, downloaded)
+            photo_ref = save_card_image(card_bytes, output_dir=_cards_dir(config))
+    except Exception as exc:  # noqa: BLE001 — при сбое рендера не теряем пост
+        logger.warning("Не удалось отрендерить Pillow-карточку: %s", exc)
+
+    post_id = db.create_post(
+        {
+            "original_url": original_url,
+            "normalized_key": normalized_key,
+            "user_note": user_note,
+            "title": str(info.get("title") or ""),
+            "price": str(info.get("price") or ""),
+            "description": str(info.get("description") or ""),
+            "photo_ref": photo_ref,
+            "photo_url": str(info.get("photo_url") or (image_urls[0] if image_urls else "")),
+            "affiliate_url": chosen_url,
+            "affiliate_full_url": chosen_url,
+            "erid": resolved_erid,
+            "post_text": content.post_text,
+            "video_script_json": json.dumps(content.video_script, ensure_ascii=False),
+            "status": status,
+            "price_check_status": price_check_status,
+            "wb_price": str(info.get("wb_price") or ""),
+            "ozon_price": str(info.get("ozon_price") or ""),
+            "verified_discount_pct": verified_discount_pct,
+            "rating": str(info.get("rating") or ""),
+            "reviews_count": int(info.get("reviews_count") or 0),
+            "promo_code": promo,
+        }
+    )
+    db.mark_product_seen(normalized_key, title=str(info.get("title") or ""))
+    return post_id
 
 
 async def send_post_content(
@@ -227,15 +348,18 @@ async def send_post_content(
     photo_ref: str = "",
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> Message:
-    """Отправляет пост с фото (caption) или текстом; при ошибке URL-картинки пробует скачать её."""
+    """Отправляет пост с фото (локальный файл, file_id или URL) либо текстом."""
     clean_photo = (photo_ref or "").strip()
     visible_len = len(strip_html_tags(text))
 
     if clean_photo and visible_len <= 1024:
+        photo_arg: Any = clean_photo
+        if not clean_photo.startswith(("http://", "https://")) and Path(clean_photo).is_file():
+            photo_arg = FSInputFile(clean_photo)
         try:
             return await bot.send_photo(
                 chat_id=chat_id,
-                photo=clean_photo,
+                photo=photo_arg,
                 caption=text,
                 parse_mode="HTML",
                 reply_markup=reply_markup,
@@ -259,9 +383,9 @@ async def send_post_content(
                     logger.warning("Не удалось скачать фото по URL: %s", dl_exc)
 
     if clean_photo and visible_len > 1024:
-        # Случай только для админского предпросмотра при длинной служебной шапке
         try:
-            await bot.send_photo(chat_id=chat_id, photo=clean_photo)
+            photo_arg = FSInputFile(clean_photo) if Path(clean_photo).is_file() else clean_photo
+            await bot.send_photo(chat_id=chat_id, photo=photo_arg)
         except Exception:
             pass
 
@@ -270,7 +394,7 @@ async def send_post_content(
         text=text,
         parse_mode="HTML",
         reply_markup=reply_markup,
-        disable_web_page_preview=False,
+        disable_web_page_preview=True,
     )
 
 
@@ -298,110 +422,56 @@ def create_router(
         data = await state.get_data()
         await state.clear()
 
-        status_msg = await message.answer(
-            f"🧠 Генерирую пост и видео-сценарий ({html.escape(llm.provider_label)})..."
-        )
+        status_msg = await message.answer("🖼 Собираю карточку товара...")
 
         product_info = {
             "title": data.get("title", ""),
+            "brand": data.get("brand", ""),
             "price": data.get("price", ""),
-            "user_note": data.get("user_note", ""),
-            "description": data.get("description", ""),
-            "stock_amount": data.get("stock_amount", ""),
-            "potential_discount": data.get("potential_discount", ""),
-            "promise": data.get("promise", ""),
             "wb_price": data.get("wb_price", ""),
             "ozon_price": data.get("ozon_price", ""),
             "old_price": data.get("old_price", ""),
             "rating": data.get("rating", ""),
             "reviews_count": data.get("reviews_count", 0),
-            "promo_code": data.get("promo_code", "") or config.default_promo_code,
+            "bought_text": data.get("bought_text", ""),
+            "promo_code": data.get("promo_code", "") or _active_promo(db, config),
+            "photo_url": data.get("photo_url", "") or data.get("photo_ref", ""),
+            "photo_ref": data.get("photo_ref", "") or data.get("photo_url", ""),
+            "images": data.get("images") or [],
+            "description": data.get("description", ""),
         }
         affiliate_url = data.get("affiliate_url") or data.get("original_url", "")
         erid = data.get("erid", "")
 
-        # Шаблонный фолбэк (Y1): воронка не роняет черновик при недоступности всех LLM
-        generated, template_used = await generate_or_template(
-            llm, config, product_info, affiliate_url, erid
-        )
-        if template_used:
-            await notify_admin(
-                message.bot,
-                config,
-                "⚙️ Все LLM-провайдеры недоступны — текст собран по шаблону. "
-                "Проверьте LLM_BASE_URL / LLM_API_KEY или локальную Ollama.",
-                alert=True,
-            )
-
-        post_id = db.create_post(
-            {
-                "original_url": data["original_url"],
-                "normalized_key": data["normalized_key"],
-                "user_note": data.get("user_note", ""),
-                "title": data.get("title", ""),
-                "price": data.get("price", ""),
-                "promise": data.get("promise", ""),
-                "potential_discount": data.get("potential_discount", ""),
-                "stock_amount": data.get("stock_amount", ""),
-                "description": data.get("description", ""),
-                "photo_ref": data.get("photo_ref", "") or data.get("photo_url", ""),
-                "affiliate_url": affiliate_url,
-                "affiliate_full_url": data.get("affiliate_full_url", affiliate_url),
-                "erid": erid,
-                "post_text": generated.post_text,
-                "video_script_json": json.dumps(generated.video_script, ensure_ascii=False, indent=2),
-                "status": "draft",
-                "price_check_status": data.get("price_check_status", ""),
-                "wb_price": data.get("wb_price", ""),
-                "ozon_price": data.get("ozon_price", ""),
-                "verified_discount_pct": data.get("verified_discount_pct", 0),
-                "rating": data.get("rating", ""),
-                "reviews_count": data.get("reviews_count", 0),
-                "promo_code": data.get("promo_code", "") or config.default_promo_code,
-                "photo_url": data.get("photo_url", ""),
-            }
+        post_id = await build_and_render_cozy_post(
+            db,
+            config,
+            affiliate,
+            product_info,
+            original_url=data["original_url"],
+            normalized_key=data["normalized_key"],
+            affiliate_url=affiliate_url,
+            erid=erid,
+            price_check_status=data.get("price_check_status", ""),
+            verified_discount_pct=float(data.get("verified_discount_pct", 0) or 0),
+            user_note=data.get("user_note", ""),
         )
 
         post = db.get_post(post_id)
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         if post:
             await send_admin_preview(message.bot, config.admin_telegram_id, post)
-            await notify_admin(
-                message.bot,
-                config,
-                f"📝 Создан черновик #{post_id}" + (" (шаблонный текст)" if template_used else ""),
-            )
 
     async def proceed_after_dup_check(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
         original_url = data["original_url"]
 
         if affiliate.is_configured:
-            url_erid = extract_erid_from_url(original_url)
-            if url_erid:
-                await run_api_step(message, state, erid=url_erid)
-                return
-
-            await state.set_state(PostFlow.wait_erid)
-            buttons: list[list[InlineKeyboardButton]] = []
-            if config.yandex_default_erid:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=f"🏷 Использовать erid по умолчанию ({config.yandex_default_erid[:14]}…)",
-                            callback_data="erid:default",
-                        )
-                    ]
-                )
-            buttons.append(
-                [InlineKeyboardButton(text="➡️ Продолжить без erid", callback_data="erid:skip")]
-            )
-            await message.answer(
-                "🏷 Введите <b>erid</b> для маркировки рекламы (или вставьте готовую промаркированную ссылку целиком — я сам достану erid).\n"
-                "Либо выберите вариант кнопкой ниже:",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-            )
+            url_erid = extract_erid_from_url(original_url) or config.yandex_default_erid
+            await run_api_step(message, state, erid=url_erid)
             return
 
         # Фолбэк-режим без API-токена: лёгкий парсинг HTML/OpenGraph
@@ -540,23 +610,22 @@ def create_router(
             else "🟡 Ручной фолбэк (YANDEX_API_TOKEN не задан)"
         )
         await message.answer(
-            "👋 <b>Бот контент-воронки Яндекс Маркета готов к работе.</b>\n\n"
+            "👋 <b>Бот автопостинга скидок Яндекс Маркета (COZY SALE) готов к работе.</b>\n\n"
             f"Режим партнёрки: {api_mode}\n"
-            f"LLM: <code>{html.escape(llm.provider_label)}</code> | модель: "
-            f"<code>{html.escape(config.resolved_llm_model)}</code>\n"
+            f"Автопубликация: <code>{'AUTO' if config.auto_publish else 'предпросмотр админу'}</code> | "
+            f"Лимит: <code>{config.max_posts_per_day}/день</code> ({config.post_window_start}–{config.post_window_end} MSK)\n"
             f"Канал: <code>{html.escape(config.channel_id)}</code>\n\n"
             "<b>Как пользоваться:</b>\n"
-            "Просто отправьте ссылку на товар Яндекс Маркета и (по желанию) короткую заметку в том же сообщении.\n"
-            "Например:\n"
-            "<code>https://market.yandex.ru/product--.../123456 хороший бюджетный кронштейн для монитора</code>\n"
-            "Или просто готовую реферальную ссылку <code>market.yandex.ru/cc/...</code> "
-            "(лучше с коротким запросом-подсказкой через пробел — поможет достать рейтинг/фото).\n\n"
-            "Команды:\n"
-            "/queue — показать очередь отложенного постинга\n"
-            "/history — последние 10 товаров в базе\n"
-            "/digest — сводка по постам и партнёрским ссылкам\n"
-            "/find &lt;запрос&gt; — реальное сравнение цен ЯМ/WB/Ozon и карточка находки\n"
-            "🔗 «Партнёрская ссылка (/cc/)» — кнопка в предпросмотре, чтобы вставить свою реферальную ссылку\n"
+            "• Пришлите любую ссылку Яндекс Маркета (обычную или чужую <code>/cc/</code>) — "
+            "бот соберёт карточку-картинку и перебьёт ссылку на вашу.\n\n"
+            "<b>Команды:</b>\n"
+            "/find_now — разово найти 1–3 лучших скидки и показать превью\n"
+            "/set_promo &lt;код&gt; — задать или сбросить временный промокод\n"
+            "/status — посты сегодня, очередь, активный промокод и прокси\n"
+            "/find &lt;запрос&gt; — сравнение цен ЯМ/WB/Ozon по запросу\n"
+            "/queue — очередь отложенного постинга\n"
+            "/history — последние 10 постов\n"
+            "/digest — сводка за сутки\n"
             "/cancel — сбросить текущий ввод",
             parse_mode="HTML",
         )
@@ -605,6 +674,85 @@ def create_router(
     @router.message(Command("digest"))
     async def cmd_digest(message: Message) -> None:
         await message.answer(build_digest_text(db, config), parse_mode="HTML")
+
+    @router.message(Command("set_promo"))
+    async def cmd_set_promo(message: Message) -> None:
+        parts = (message.text or "").split(maxsplit=1)
+        raw_code = parts[1].strip() if len(parts) > 1 else ""
+        if not raw_code or raw_code.lower() in ("-", "off", "clear", "сброс", "нет"):
+            db.set_setting("active_promo", "__NONE__")
+            await message.answer("🎟 Временный промокод сброшен.")
+            return
+        db.set_setting("active_promo", raw_code)
+        await message.answer(
+            f"🎟 Активный промокод установлен: <code>{html.escape(raw_code)}</code>",
+            parse_mode="HTML",
+        )
+
+    @router.message(Command("status"))
+    async def cmd_status(message: Message) -> None:
+        published_today = db.count_published_today(config.timezone)
+        queued_count = len(db.list_queued_posts())
+        seen_count = db.count_seen_products()
+        promo = _active_promo(db, config) or "нет"
+        try:
+            now_local = datetime.now(ZoneInfo(config.timezone))
+        except Exception:
+            now_local = datetime.now(timezone.utc)
+        in_window = is_within_post_window(now_local, config.post_window_start, config.post_window_end)
+        proxy_state = (
+            "🟢 активен"
+            if proxy_active()
+            else ("🟡 задан, но в паузе/нет socksio" if proxy_url() else "⚪ выключен (напрямую)")
+        )
+        api_state = "🟢 подключено" if affiliate.is_configured else "🟡 фолбэк (токен не задан)"
+        await message.answer(
+            "📊 <b>Состояние конвейера</b>\n\n"
+            f"• Постов сегодня: <b>{published_today} / {config.max_posts_per_day}</b>\n"
+            f"• Окно постинга ({html.escape(config.timezone)}): "
+            f"<code>{config.post_window_start}–{config.post_window_end}</code> "
+            f"({'🟢 открыто' if in_window else '⏸ закрыто'})\n"
+            f"• Режим: <code>{'AUTO_PUBLISH' if config.auto_publish else 'превью админу'}</code>\n"
+            f"• Очередь публикаций: <b>{queued_count}</b>\n"
+            f"• Дедупликация (seen_products): <b>{seen_count}</b> (окно {config.dedup_days} дн.)\n"
+            f"• Активный промокод: <code>{html.escape(promo)}</code>\n"
+            f"• Партнёрское API: {api_state}\n"
+            f"• OUTBOUND_PROXY (только маркетплейсы/фото): {proxy_state}\n"
+            "• Telegram Bot API: 🟢 напрямую без прокси",
+            parse_mode="HTML",
+        )
+
+    @router.message(Command("find_now"))
+    async def cmd_find_now(message: Message) -> None:
+        wait_msg = await message.answer(
+            "🔎 Ищу 1–3 лучших скидки (рейтинг/отзывы/история цен + сравнение WB/Ozon)..."
+        )
+        deals = await find_best_deals(config, db, limit=3)
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        if not deals:
+            await message.answer(
+                "😔 Подходящих скидок сейчас не найдено (или все уже были за последние 7 дней)."
+            )
+            return
+
+        promo = _active_promo(db, config)
+        for deal in deals:
+            post_id = await build_and_render_cozy_post(
+                db,
+                config,
+                affiliate,
+                deal.as_post_info(promo_code=promo),
+                original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
+                normalized_key=deal.normalized_key,
+                price_check_status=PRICE_CHECK_VERIFIED,
+                verified_discount_pct=deal.discount_pct,
+            )
+            post = db.get_post(post_id)
+            if post:
+                await send_admin_preview(message.bot, config.admin_telegram_id, post)
 
     @router.message(Command("find"))
     async def cmd_find(message: Message) -> None:
@@ -673,31 +821,23 @@ def create_router(
             "old_price": check.old_price,
             "rating": check.rating or "",
             "reviews_count": check.rating_count or 0,
-            "promo_code": check.promo_code,
+            "promo_code": check.promo_code or _active_promo(db, config),
             "photo_url": check.image_url,
+            "images": [check.image_url] if check.image_url else [],
         }
-        content = build_minimal_content(
-            product_info, affiliate_url, erid,
-            config.ad_label_template, config.ad_label_no_erid,
-            show_ad_footer=config.show_ad_footer,
+        fields_status = PRICE_CHECK_VERIFIED if check.ok else ""
+        post_id = await build_and_render_cozy_post(
+            db,
+            config,
+            affiliate,
+            product_info,
+            original_url=check.url or f"find:{query.lower()}",
+            normalized_key=normalize_market_url(check.url) or f"find:{query.lower()}",
+            affiliate_url=affiliate_url,
+            erid=erid,
+            price_check_status=fields_status,
+            verified_discount_pct=round(check.discount_pct, 1),
         )
-        fields = check.as_post_fields()
-        if not check.ok:
-            fields["price_check_status"] = ""
-            fields["blocked_reason"] = ""
-        fields.update(
-            {
-                "normalized_key": normalize_market_url(check.url) or f"find:{query.lower()}",
-                "affiliate_url": affiliate_url,
-                "affiliate_full_url": affiliate_url,
-                "erid": erid,
-                "post_text": content.post_text,
-                "video_script_json": json.dumps(content.video_script, ensure_ascii=False, indent=2),
-                "status": "draft",
-                "photo_ref": check.image_url,
-            }
-        )
-        post_id = db.create_post(fields)
         post = db.get_post(post_id)
         await wait_msg.delete()
         if post:
@@ -856,7 +996,28 @@ def create_router(
             await message.answer("Отправьте фото, ссылку на картинку или `-` чтобы убрать фото.")
             return
 
-        db.update_post(int(post_id), photo_ref=new_photo)
+        if not new_photo:
+            new_photo_ref = ""
+        elif message.photo:
+            new_photo_ref = new_photo
+        else:
+            existing_post = db.get_post(int(post_id)) or {}
+            info = {
+                "title": existing_post.get("title", ""),
+                "price": existing_post.get("price", ""),
+                "rating": existing_post.get("rating", ""),
+                "reviews_count": existing_post.get("reviews_count", 0),
+                "photo_url": new_photo,
+            }
+            new_photo_ref = new_photo
+            try:
+                imgs = await download_product_images([new_photo], max_images=1)
+                if imgs:
+                    new_photo_ref = save_card_image(render_product_card(info, imgs), output_dir=_cards_dir(config))
+            except Exception as exc:
+                logger.warning("Рендер нового фото #%s не прошёл: %s", post_id, exc)
+
+        db.update_post(int(post_id), photo_ref=new_photo_ref, photo_url=new_photo)
         await state.clear()
         post = db.get_post(int(post_id))
         if post:
@@ -995,40 +1156,43 @@ def create_router(
             await callback.answer("Пост не найден в БД", show_alert=True)
             return
 
-        await callback.answer("Перегенерирую...")
-        wait_msg = await callback.message.answer(
-            f"🔄 Перегенерирую текст и сценарий для #{post_id} ({html.escape(llm.provider_label)})..."
-        )
-        generated, template_used = await generate_or_template(
-            llm,
-            config,
-            {
-                "title": post.get("title", ""),
-                "price": post.get("price", ""),
-                "user_note": post.get("user_note", ""),
-                "description": post.get("description", ""),
-                "stock_amount": post.get("stock_amount", ""),
-                "potential_discount": post.get("potential_discount", ""),
-                "promise": post.get("promise", ""),
-            },
+        await callback.answer("Обновляю карточку...")
+        info = {
+            "title": post.get("title", ""),
+            "price": post.get("price", ""),
+            "wb_price": post.get("wb_price", ""),
+            "ozon_price": post.get("ozon_price", ""),
+            "rating": post.get("rating", ""),
+            "reviews_count": post.get("reviews_count", 0),
+            "promo_code": post.get("promo_code", "") or _active_promo(db, config),
+            "photo_url": post.get("photo_url", ""),
+        }
+        content = build_cozy_content(
+            info,
             post.get("affiliate_url") or post.get("original_url", ""),
             post.get("erid", ""),
+            config.ad_label_template,
+            config.ad_label_no_erid,
+            show_erid=_effective_show_erid(config),
             regenerate=True,
         )
-        if template_used:
-            await notify_admin(
-                callback.bot,
-                config,
-                f"⚙️ Перегенерация #{post_id}: LLM недоступна, использован шаблон.",
-                alert=True,
+        new_photo_ref = post.get("photo_ref") or ""
+        try:
+            imgs = await download_product_images(
+                [post.get("photo_url", "")] if post.get("photo_url") else [],
+                max_images=2,
             )
+            card_bytes = render_product_card(info, imgs)
+            new_photo_ref = save_card_image(card_bytes, output_dir=_cards_dir(config))
+        except Exception as exc:
+            logger.warning("Ошибка ререндера карточки #%s: %s", post_id, exc)
 
         db.update_post(
             post_id,
-            post_text=generated.post_text,
-            video_script_json=json.dumps(generated.video_script, ensure_ascii=False, indent=2),
+            post_text=content.post_text,
+            photo_ref=new_photo_ref,
+            video_script_json=json.dumps(content.video_script, ensure_ascii=False),
         )
-        await wait_msg.delete()
         updated = db.get_post(post_id)
         if updated:
             await send_admin_preview(callback.bot, config.admin_telegram_id, updated)
@@ -1123,7 +1287,18 @@ def create_router(
             return
 
         await state.clear()
-        await state.update_data(**product.as_fsm_data(note, config), partner_ready=True)
+        fsm_data = product.as_fsm_data(note, config)
+        # Если настроено своё партнёрское API — перебиваем чужую /cc/-ссылку на свою партнёрскую
+        if affiliate.is_configured:
+            canonical = product.resolved_url or partner_url
+            own_url, own_erid, via_api = await affiliate.safe_create_link(
+                canonical, erid=product.erid or config.yandex_default_erid
+            )
+            if via_api and own_url:
+                fsm_data["affiliate_url"] = own_url
+                fsm_data["affiliate_full_url"] = own_url
+                fsm_data["erid"] = own_erid
+        await state.update_data(**fsm_data, partner_ready=True)
         dups = db.find_duplicates(product.normalized_key)
         if dups:
             last = dups[0]
@@ -1303,6 +1478,63 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
         await send(bot, config, f"🕒✅ Отложенный пост #{post_id} опубликован в канал!")
 
 
+async def run_auto_deal_cycle(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    affiliate: YandexAffiliateClient,
+    *,
+    now_local: datetime | None = None,
+    deals_fn: Callable[..., Awaitable[list[DealCandidate]]] | None = None,
+) -> int:
+    """Автоматический поиск и публикация/превью 1 лучшей скидки в окне расписания."""
+    try:
+        tz = ZoneInfo(config.timezone)
+    except Exception:
+        tz = timezone.utc
+    current_local = now_local or datetime.now(tz)
+
+    if not is_within_post_window(current_local, config.post_window_start, config.post_window_end):
+        logger.debug("Автопоиск пропущен: вне окна %s–%s", config.post_window_start, config.post_window_end)
+        return 0
+
+    published_today = db.count_published_today(config.timezone)
+    if published_today >= config.max_posts_per_day:
+        logger.info("Дневной лимит публикаций исчерпан (%s/%s)", published_today, config.max_posts_per_day)
+        return 0
+
+    finder = deals_fn or find_best_deals
+    deals = await finder(config, db, limit=1)
+    if not deals:
+        return 0
+
+    deal = deals[0]
+    promo = _active_promo(db, config)
+    post_id = await build_and_render_cozy_post(
+        db,
+        config,
+        affiliate,
+        deal.as_post_info(promo_code=promo),
+        original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
+        normalized_key=deal.normalized_key,
+        price_check_status=PRICE_CHECK_VERIFIED,
+        verified_discount_pct=deal.discount_pct,
+    )
+    post = db.get_post(post_id)
+    if not post:
+        return 0
+
+    if config.auto_publish:
+        status = await publish_post(bot, db, config, post, send_post_content)
+        if status == "published":
+            return post_id
+        await send_admin_preview(bot, config.admin_telegram_id, post)
+        return post_id
+
+    await send_admin_preview(bot, config.admin_telegram_id, post)
+    return post_id
+
+
 async def main() -> None:
     config = load_config()
     db = Database(config.db_path)
@@ -1311,6 +1543,7 @@ async def main() -> None:
     affiliate = YandexAffiliateClient(config)
     llm = build_llm_client(config)
 
+    # Telegram Bot API всегда идёт напрямую без OUTBOUND_PROXY (экономия прокси-трафика)
     bot = Bot(token=config.bot_token)
     dp = Dispatcher(storage=MemoryStorage())
 
@@ -1330,6 +1563,14 @@ async def main() -> None:
         replace_existing=True,
     )
     scheduler.add_job(
+        run_auto_deal_cycle,
+        trigger="interval",
+        minutes=config.auto_search_interval_minutes,
+        args=[bot, db, config, affiliate],
+        id="auto_deal_finder_job",
+        replace_existing=True,
+    )
+    scheduler.add_job(
         send_daily_digest,
         trigger=CronTrigger(hour=config.daily_digest_hour, minute=0, timezone=config.timezone),
         args=[bot, db, config],
@@ -1339,12 +1580,12 @@ async def main() -> None:
     scheduler.start()
 
     logger.info(
-        "Бот запущен. API Яндекс Маркета: %s | LLM: %s (%s) | ретраи API: %s | дайджест: %02d:00",
+        "Бот запущен (COZY SALE). API Маркета: %s | LLM: %s | Автопоиск: каждые %s мин | Окно: %s–%s",
         "включён" if affiliate.is_configured else "ручной фолбэк",
-        llm.provider_label,
-        config.resolved_llm_model,
-        config.api_retry_attempts,
-        config.daily_digest_hour,
+        "включена" if config.llm_enabled else "отключена",
+        config.auto_search_interval_minutes,
+        config.post_window_start,
+        config.post_window_end,
     )
     try:
         await dp.start_polling(bot)

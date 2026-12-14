@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -13,6 +14,8 @@ from outbound_http import async_client
 
 from config import Config
 from monetization import has_partner_marker
+
+logger = logging.getLogger("yanmarket_bot.affiliate")
 
 
 class AffiliateAPIError(Exception):
@@ -340,3 +343,33 @@ class YandexAffiliateClient:
         if not has_partner_marker(result.best_url) and not result.erid:
             raise AffiliateAPIError("API вернул ссылку без партнёрского маркера (0% комиссии)")
         return result
+
+    async def safe_create_link(self, url: str, erid: str = "") -> tuple[str, str, bool]:
+        """Безопасный фолбэк генерации реферальной ссылки: (url, erid, generated_via_api).
+
+        Если API-ключ не задан, ссылка уже содержит партнёрский маркер (/cc/) или API
+        ответил ошибкой — не падает, пишет понятный лог и возвращает исходную ссылку.
+        """
+        clean = (url or "").strip()
+        if not clean:
+            return "", "", False
+
+        parsed = urlparse(clean)
+        path = (parsed.path or "").lower().rstrip("/")
+        is_short_cc = path.startswith("/cc/") or (parsed.hostname or "").lower() in ("ya.cc", "yandex.cc")
+        if is_short_cc and not self.is_configured:
+            logger.info("Используем готовую /cc/-ссылку (API партнёрки не настроен): %s", clean)
+            return clean, extract_erid_from_url(clean) or erid, False
+
+        if not self.is_configured:
+            logger.warning(
+                "YANDEX_API_TOKEN или YANDEX_CLID/YANDEX_PLACE_ID не заданы — оставляем исходную ссылку без падения"
+            )
+            return clean, extract_erid_from_url(clean) or erid, False
+
+        try:
+            res = await self.create_link(clean, erid=erid)
+            return res.best_url, res.erid or erid, True
+        except AffiliateAPIError as exc:
+            logger.warning("Фолбэк партнёрской ссылки (API недоступен: %s) -> %s", exc, clean)
+            return clean, extract_erid_from_url(clean) or erid, False

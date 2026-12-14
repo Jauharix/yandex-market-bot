@@ -67,6 +67,21 @@ class Config:
     # Опциональный выходной SOCKS5-прокси (обратный туннель с ПК админа); пусто = без прокси
     outbound_proxy: str = ""
 
+    # Автономный режим без LLM + параметры автопоиска и расписания (COZY SALE)
+    llm_enabled: bool = False
+    show_erid: bool = False
+    min_discount_pct: float = 25.0
+    deal_min_price: int = 300
+    deal_max_price: int = 50000
+    deal_queries_per_run: int = 3
+    categories_path: str = "config/categories.json"
+    dedup_days: int = 7
+    max_posts_per_day: int = 6
+    post_window_start: str = "09:00"
+    post_window_end: str = "22:00"
+    auto_publish: bool = False
+    auto_search_interval_minutes: int = 120
+
     @property
     def resolved_llm_model(self) -> str:
         # Модель по умолчанию для OpenAI-совместимого API (OpenCode Go) — hy4-flash.
@@ -188,8 +203,8 @@ def load_config() -> Config:
             "MARKETPLACE_SOURCES", "wildberries,ozon,yandex_market,compare"
         ),
         min_real_discount_pct=_env_float("MIN_REAL_DISCOUNT_PCT", 15.0, 0.0),
-        min_rating=_env_float("MIN_RATING", 4.0, 0.0),
-        min_reviews=_env_int("MIN_REVIEWS", 10, 0),
+        min_rating=_env_float("MIN_RATING", 4.6, 0.0),
+        min_reviews=_env_int("MIN_REVIEWS", 30, 0),
         require_price_check=_env_bool("REQUIRE_PRICE_CHECK", True),
         compare_per_source_limit=_env_int("COMPARE_PER_SOURCE_LIMIT", 5, 1),
         price_check_timeout=_env_float("PRICE_CHECK_TIMEOUT", 60.0, 5.0),
@@ -197,4 +212,17 @@ def load_config() -> Config:
         default_promo_code=_env("DEFAULT_PROMO_CODE"),
         show_ad_footer=_env_bool("SHOW_AD_FOOTER", False),
         outbound_proxy=_env("OUTBOUND_PROXY"),
+        llm_enabled=_env_bool("LLM_ENABLED", False),
+        show_erid=_env_bool("SHOW_ERID", False),
+        min_discount_pct=_env_float("MIN_DISCOUNT_PCT", 25.0, 0.0),
+        deal_min_price=_env_int("DEAL_MIN_PRICE", 300, 0),
+        deal_max_price=_env_int("DEAL_MAX_PRICE", 50000, 1),
+        deal_queries_per_run=_env_int("DEAL_QUERIES_PER_RUN", 3, 1),
+        categories_path=_env("CATEGORIES_PATH", "config/categories.json"),
+        dedup_days=_env_int("DEDUP_DAYS", 7, 1),
+        max_posts_per_day=_env_int("MAX_POSTS_PER_DAY", 6, 1),
+        post_window_start=_env("POST_WINDOW_START", "09:00"),
+        post_window_end=_env("POST_WINDOW_END", "22:00"),
+        auto_publish=_env_bool("AUTO_PUBLISH", False),
+        auto_search_interval_minutes=_env_int("AUTO_SEARCH_INTERVAL_MINUTES", 120, 5),
     )
