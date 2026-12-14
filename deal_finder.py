@@ -28,6 +28,8 @@ from config import Config
 from db import Database
 from market_research import _as_float, _get, best_offer
 from scraper import (
+    canonical_yandex_image_key,
+    dedupe_image_urls,
     extract_ids_from_url,
     extract_search_extras_from_html,
     extract_valid_promo_code,
@@ -142,15 +144,15 @@ def _extract_images(item: Any) -> list[str]:
             u = str(img or "").strip()
             if u.startswith("//"):
                 u = f"https:{u}"
-            if u.startswith(("http://", "https://")) and u not in urls:
+            if u.startswith(("http://", "https://")):
                 urls.append(u)
     for key in ("image", "image_url", "photo", "photo_url"):
         u = str(_get(item, key, "") or "").strip()
         if u.startswith("//"):
             u = f"https:{u}"
-        if u.startswith(("http://", "https://")) and u not in urls:
+        if u.startswith(("http://", "https://")):
             urls.append(u)
-    return urls[:2]
+    return dedupe_image_urls(urls, limit=3)
 
 
 def _extract_bought_info(item: Any) -> tuple[int | None, str]:
@@ -375,11 +377,9 @@ async def enrich_with_affiliate(
     if res.title and len(res.title) > len(candidate.title):
         candidate.title = res.title
     if res.product_photo:
-        merged = [res.product_photo]
-        for img in candidate.images:
-            if img and img != res.product_photo and img not in merged:
-                merged.append(img)
-        candidate.images = merged[:2]
+        api_key = canonical_yandex_image_key(res.product_photo)
+        rest = [img for img in candidate.images if canonical_yandex_image_key(img) != api_key]
+        candidate.images = dedupe_image_urls([res.product_photo, *rest], limit=3)
     if res.price_rub and res.price_rub > 0:
         candidate.price = res.price_rub
     if res.discount_pct and 0 < res.discount_pct < 95:
@@ -502,10 +502,7 @@ def _merge_matched_dict(target: dict[str, Any], source: dict[str, Any]) -> None:
     for field_name, val in source.items():
         if field_name == "images" and isinstance(val, list):
             existing = list(target.get("images") or [])
-            for u in val:
-                if u and u not in existing:
-                    existing.append(u)
-            target["images"] = existing[:3]
+            target["images"] = dedupe_image_urls([*existing, *val], limit=3)
         elif val and not target.get(field_name):
             target[field_name] = val
 
@@ -576,10 +573,7 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
             if not cand.promo_code and matched.get("promo_code"):
                 cand.promo_code = str(matched["promo_code"])
             if matched.get("images"):
-                for img_u in matched["images"]:
-                    if img_u and img_u not in cand.images:
-                        cand.images.append(img_u)
-                cand.images = cand.images[:3]
+                cand.images = dedupe_image_urls([*cand.images, *matched["images"]], limit=3)
 
         if not cand.brand:
             cand.brand = infer_brand_from_title(cand.title)

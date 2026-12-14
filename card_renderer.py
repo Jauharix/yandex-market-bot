@@ -26,7 +26,7 @@ import httpx
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from outbound_http import async_client
-from scraper import infer_brand_from_title, parse_bought_count
+from scraper import dedupe_image_urls, infer_brand_from_title, parse_bought_count
 
 logger = logging.getLogger("yanmarket_bot.card_renderer")
 
@@ -153,6 +153,40 @@ def _decode_image_bytes(raw_bytes: bytes) -> Image.Image | None:
         return None
 
 
+def _dhash64(img: Image.Image) -> int:
+    """Вычисляет 64-битный difference hash (8x8 grayscale)."""
+    small = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = list(small.getdata())
+    bits = 0
+    for row in range(8):
+        base = row * 9
+        for col in range(8):
+            if px[base + col] > px[base + col + 1]:
+                bits |= 1 << (row * 8 + col)
+    return bits
+
+
+def _mean_abs_diff_16x16(img1: Image.Image, img2: Image.Image) -> float:
+    a = img1.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
+    b = img2.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
+    pa = list(a.getdata())
+    pb = list(b.getdata())
+    total = sum(abs(c1 - c2) for p1, p2 in zip(pa, pb) for c1, c2 in zip(p1, p2))
+    return total / (len(pa) * 3)
+
+
+def _images_visually_similar(img1: Image.Image, img2: Image.Image) -> bool:
+    """Отсекает визуально одинаковое 2-е фото (разное разрешение/сжатие одного ракурса)."""
+    mad = _mean_abs_diff_16x16(img1, img2)
+    if mad < 10.0:
+        return True
+    if mad > 25.0:
+        # Разные цвета/контраст (включая разные однотонные фото) — это разные картинки
+        return False
+    hamming = (_dhash64(img1) ^ _dhash64(img2)).bit_count()
+    return hamming <= 8
+
+
 def _fit_photo_slot(
     img: Image.Image,
     slot_size: tuple[int, int],
@@ -160,6 +194,8 @@ def _fit_photo_slot(
     *,
     right_rounded: bool = True,
     crop_to_fill: bool = False,
+    force_cover: bool = False,
+    centering: tuple[float, float] = (0.5, 0.0),
 ) -> Image.Image:
     w, h = slot_size
     canvas = Image.new("RGBA", (w, h), (*_CARD_BG, 255))
@@ -168,11 +204,14 @@ def _fit_photo_slot(
     slot_ratio = h / max(1, w)
     img_ratio = rgba.height / max(1, rgba.width)
 
-    if crop_to_fill:
+    if force_cover:
+        fitted = ImageOps.fit(rgba, (w, h), Image.Resampling.LANCZOS, centering=centering)
+        canvas.paste(fitted, (0, 0), fitted)
+    elif crop_to_fill:
         # Никогда не режем верх инфографики: если фото близко к 3:4 (ratio <= 1.45), вписываем без обрезки,
         # либо при точном совпадении/сильно вытянутых фото кропаем строго с якорем y=0 (верх не срезается).
         if abs(img_ratio - slot_ratio) <= 0.12 or img_ratio > 1.45:
-            fitted = ImageOps.fit(rgba, (w, h), Image.Resampling.LANCZOS, centering=(0.5, 0.0))
+            fitted = ImageOps.fit(rgba, (w, h), Image.Resampling.LANCZOS, centering=centering)
             canvas.paste(fitted, (0, 0), fitted)
         else:
             scale_fit = ImageOps.contain(rgba, (w, h), Image.Resampling.LANCZOS)
@@ -328,16 +367,11 @@ async def download_product_images(
     direct: bool = True,
     client_factory: Callable[..., httpx.AsyncClient] | None = None,
 ) -> list[bytes]:
-    """Скачивает 1–2 фото товара напрямую (или через OUTBOUND_PROXY при direct=False) с браузерными заголовками."""
-    clean_urls: list[str] = []
-    for url in urls or []:
-        u = str(url or "").strip()
-        if not u or not u.startswith(("http://", "https://")):
-            continue
-        if u not in clean_urls:
-            clean_urls.append(u)
-        if len(clean_urls) >= max(1, max_images):
-            break
+    """Скачивает 1–2 уникальных фото товара напрямую (или через OUTBOUND_PROXY при direct=False)."""
+    clean_urls = dedupe_image_urls(
+        [str(u or "").strip() for u in (urls or []) if str(u or "").strip()],
+        limit=max(1, max_images),
+    )
 
     if not clean_urls:
         return []
@@ -389,11 +423,17 @@ def render_product_card(
     content_width = width - pad * 2
 
     decoded_imgs: list[Image.Image] = []
-    for raw in (images or [])[:2]:
+    for raw in images or []:
         if raw:
             decoded = _decode_image_bytes(raw)
-            if decoded is not None:
+            if decoded is None:
+                continue
+            if not decoded_imgs:
                 decoded_imgs.append(decoded)
+            elif not _images_visually_similar(decoded_imgs[0], decoded):
+                decoded_imgs.append(decoded)
+            if len(decoded_imgs) >= 2:
+                break
 
     # Компактные пропорции карточки (width/height >= 0.78, без серых полос Telegram по бокам):
     # - при 2 фото (карусель 72% + 26%) высота области фото = 780 px
@@ -429,11 +469,26 @@ def render_product_card(
     total_height = pad + photo_height + 20 + title_h + meta_gap + meta_h + bottom_pad
     base = Image.new("RGBA", (width, total_height), (*_CARD_BG, 255))
 
-    # Верхняя область фото: 2 фото (карусель без обрезки верха) или 1 фото (contain на белом фоне без обрезки верха)
+    # Верхняя область фото: 2 фото (карусель без обрезки верха, правое фото во всю высоту с левого края) или 1 фото
     if len(decoded_imgs) >= 2:
         right_w = width - (pad + left_w + photo_gap)
-        slot_1 = _fit_photo_slot(decoded_imgs[0], (left_w, photo_height), radius=radius, right_rounded=True, crop_to_fill=True)
-        slot_2 = _fit_photo_slot(decoded_imgs[1], (right_w, photo_height), radius=radius, right_rounded=False, crop_to_fill=True)
+        slot_1 = _fit_photo_slot(
+            decoded_imgs[0],
+            (left_w, photo_height),
+            radius=radius,
+            right_rounded=True,
+            crop_to_fill=True,
+            centering=(0.5, 0.0),
+        )
+        slot_2 = _fit_photo_slot(
+            decoded_imgs[1],
+            (right_w, photo_height),
+            radius=radius,
+            right_rounded=False,
+            crop_to_fill=True,
+            force_cover=True,
+            centering=(0.0, 0.0),
+        )
         base.alpha_composite(slot_1, (pad, pad))
         base.alpha_composite(slot_2, (pad + left_w + photo_gap, pad))
     elif len(decoded_imgs) == 1:

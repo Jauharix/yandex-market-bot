@@ -7,6 +7,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from outbound_http import async_client
@@ -274,13 +275,71 @@ def _normalize_mpic_url(raw_url: str) -> str:
     return u
 
 
+def canonical_yandex_image_key(url: str) -> str:
+    """Возвращает канонический ключ картинки (без размера /orig, /600x800, /9hq, протокола и query).
+
+    Пример:
+      https://avatars.mds.yandex.net/get-mpic/5234567/img_id_123/orig?a=1 -> "5234567/img_id_123"
+      https://avatars.mds.yandex.net/get-marketpic/1234/abc/600x800 -> "1234/abc"
+    """
+    raw = _normalize_mpic_url(url)
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    path = (parsed.path or "").strip("/")
+    m = re.match(r"^(?:get-mpic|get-marketpic)/([^/]+/[^/]+)(?:/.*)?$", path, re.IGNORECASE)
+    if m:
+        return m.group(1).lower()
+    host = (parsed.hostname or "").lower()
+    return f"{host}/{path}".lower()
+
+
+def _image_quality_score(url: str) -> tuple[int, int]:
+    """Приоритет разрешения при выборе лучшего URL одного и того же фото."""
+    parsed = urlparse(_normalize_mpic_url(url))
+    path_low = (parsed.path or "").lower()
+    if "/orig" in path_low or path_low.endswith("orig"):
+        return (5, 10_000_000)
+    if "/9hq" in path_low or path_low.endswith("9hq"):
+        return (4, 9_000_000)
+    m_size = re.search(r"/(\d{2,4})x(\d{2,4})", path_low)
+    if m_size:
+        area = int(m_size.group(1)) * int(m_size.group(2))
+        return (3, area)
+    if "/optimize" in path_low:
+        return (2, 1000)
+    if "trim" in path_low:
+        return (1, 100)
+    return (2, 0)
+
+
+def dedupe_image_urls(urls: list[str], *, limit: int = 3) -> list[str]:
+    """Дедуплицирует URL по canonical_yandex_image_key, сохраняя порядок и наибольшее разрешение."""
+    by_key: dict[str, str] = {}
+    order: list[str] = []
+    for raw in urls or []:
+        u = _normalize_mpic_url(raw)
+        if not u:
+            continue
+        key = canonical_yandex_image_key(u)
+        if not key:
+            continue
+        if key not in by_key:
+            by_key[key] = u
+            order.append(key)
+        else:
+            if _image_quality_score(u) > _image_quality_score(by_key[key]):
+                by_key[key] = u
+    return [by_key[k] for k in order[: max(1, limit)]]
+
+
 def _extract_images_from_node(node: dict[str, Any]) -> list[str]:
     urls: list[str] = []
 
     def _add(val: Any) -> None:
         if isinstance(val, str):
             u = _normalize_mpic_url(val)
-            if u and ("get-mpic" in u or "avatars.mds.yandex.net" in u) and u not in urls:
+            if u and ("get-mpic" in u or "get-marketpic" in u or "avatars.mds.yandex.net" in u):
                 urls.append(u)
         elif isinstance(val, dict):
             for k in ("url", "src", "href", "original", "preview"):
@@ -293,7 +352,7 @@ def _extract_images_from_node(node: dict[str, Any]) -> list[str]:
     for key in ("pictures", "photos", "gallery", "images", "image", "picture", "photo"):
         if node.get(key):
             _add(node.get(key))
-    return urls[:3]
+    return dedupe_image_urls(urls, limit=3)
 
 
 def _extract_rating_reviews_title(node: dict[str, Any]) -> tuple[float | None, int | None, str]:
@@ -364,10 +423,7 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
             entry["promo_code"] = promo_code
         if images:
             existing_imgs = list(entry.get("images") or [])
-            for img_u in images:
-                if img_u and img_u not in existing_imgs:
-                    existing_imgs.append(img_u)
-            entry["images"] = existing_imgs[:3]
+            entry["images"] = dedupe_image_urls([*existing_imgs, *images], limit=3)
         if rating and not entry.get("rating"):
             entry["rating"] = rating
         if reviews_count and not entry.get("reviews_count"):
@@ -552,12 +608,11 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
                 break
 
         win_imgs: list[str] = []
-        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-mpic/[^"\'\s<>\\]+', window):
+        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-(?:mpic|marketpic)/[^"\'\s<>\\]+', window):
             u = _normalize_mpic_url(im.group(0))
-            if u and u not in win_imgs:
+            if u:
                 win_imgs.append(u)
-            if len(win_imgs) >= 3:
-                break
+        win_imgs = dedupe_image_urls(win_imgs, limit=3)
 
         brand_val = b_match.group(1).strip() if b_match else ""
         bought_val = parse_bought_count(p_match.group(1)) if p_match else None
@@ -593,12 +648,11 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         dom_win = re.sub(r"\s+", " ", dom_win)
 
         dom_imgs: list[str] = []
-        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-mpic/[^"\'\s<>]+', raw_dom):
+        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-(?:mpic|marketpic)/[^"\'\s<>]+', raw_dom):
             u = _normalize_mpic_url(im.group(0))
-            if u and u not in dom_imgs:
+            if u:
                 dom_imgs.append(u)
-            if len(dom_imgs) >= 3:
-                break
+        dom_imgs = dedupe_image_urls(dom_imgs, limit=3)
 
         m_bought = re.search(
             r"(?:·|\b)\s*((?:более\s+)?\d+(?:[.,]\d+)?\s*(?:тыс\.?|[kк])?\s*купили)",

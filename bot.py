@@ -64,7 +64,7 @@ from monetization import (
 from partner_link import resolve_partner_link
 from postcard import attach_partner_link, build_cozy_content, build_minimal_content
 from publishing import publish_post
-from scraper import scrape_product
+from scraper import canonical_yandex_image_key, dedupe_image_urls, scrape_product
 from yandex_affiliate import (
     AffiliateAPIError,
     YandexAffiliateClient,
@@ -270,11 +270,11 @@ async def build_and_render_cozy_post(
     chosen_url = (affiliate_url or info.get("affiliate_url") or "").strip()
     resolved_erid = (erid or info.get("erid") or config.yandex_default_erid).strip()
 
-    image_urls = [str(u).strip() for u in (info.get("images") or []) if str(u).strip()]
+    image_urls = dedupe_image_urls([str(u).strip() for u in (info.get("images") or []) if str(u).strip()], limit=3)
     if not image_urls and info.get("photo_url"):
-        image_urls = [str(info["photo_url"]).strip()]
+        image_urls = dedupe_image_urls([str(info["photo_url"]).strip()], limit=3)
     if not image_urls and info.get("photo_ref") and str(info["photo_ref"]).startswith("http"):
-        image_urls = [str(info["photo_ref"]).strip()]
+        image_urls = dedupe_image_urls([str(info["photo_ref"]).strip()], limit=3)
 
     if not chosen_url and original_url.startswith("http") and affiliate.is_configured:
         api_res, via_api = await affiliate.safe_create_link_full(original_url, erid=resolved_erid)
@@ -284,7 +284,9 @@ async def build_and_render_cozy_post(
             if api_res.title and len(api_res.title) > len(str(info.get("title") or "")):
                 info["title"] = api_res.title
             if api_res.product_photo:
-                image_urls = [api_res.product_photo] + [u for u in image_urls if u != api_res.product_photo]
+                api_key = canonical_yandex_image_key(api_res.product_photo)
+                rest = [u for u in image_urls if canonical_yandex_image_key(u) != api_key]
+                image_urls = dedupe_image_urls([api_res.product_photo, *rest], limit=3)
             if api_res.price_rub and api_res.price_rub > 0:
                 info["price"] = int(round(api_res.price_rub))
                 if api_res.discount_pct and 0 < api_res.discount_pct < 95:
@@ -851,7 +853,11 @@ def create_router(
 
         image_list = [check.image_url] if check.image_url else []
         if api_res and api_res.product_photo:
-            image_list = [api_res.product_photo] + [u for u in image_list if u != api_res.product_photo]
+            api_key = canonical_yandex_image_key(api_res.product_photo)
+            rest = [u for u in image_list if canonical_yandex_image_key(u) != api_key]
+            image_list = dedupe_image_urls([api_res.product_photo, *rest], limit=3)
+        else:
+            image_list = dedupe_image_urls(image_list, limit=3)
 
         product_info = {
             "title": (api_res.title if api_res and len(api_res.title) > len(check.title) else check.title),

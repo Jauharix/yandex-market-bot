@@ -168,3 +168,54 @@ async def test_download_product_images_uses_browser_headers_and_skips_broken() -
         client_factory=factory,
     )
     assert len(broken) == 1
+
+
+def test_canonical_image_key_and_dedupe_prefers_highest_resolution() -> None:
+    from scraper import canonical_yandex_image_key, dedupe_image_urls
+
+    u_small = "http://avatars.mds.yandex.net/get-mpic/5234567/img_id_111/600x800?foo=1"
+    u_trim = "https://avatars.mds.yandex.net/get-mpic/5234567/img_id_111/x332_trim"
+    u_orig = "https://avatars.mds.yandex.net/get-mpic/5234567/img_id_111/orig"
+    u_other = "https://avatars.mds.yandex.net/get-marketpic/999888/img_id_222/9hq"
+
+    assert canonical_yandex_image_key(u_small) == "5234567/img_id_111"
+    assert canonical_yandex_image_key(u_trim) == "5234567/img_id_111"
+    assert canonical_yandex_image_key(u_orig) == "5234567/img_id_111"
+    assert canonical_yandex_image_key(u_other) == "999888/img_id_222"
+
+    deduped = dedupe_image_urls([u_small, u_trim, u_orig, u_other], limit=3)
+    assert deduped == [u_orig, u_other]
+
+
+def test_render_drops_visually_identical_second_photo_and_uses_single_mode() -> None:
+    # Первое фото PNG 600x800, второе — та же картинка после ресайза/JPEG-сжатия
+    base_img = Image.new("RGB", (600, 800), (245, 245, 245))
+    for y in range(150, 650):
+        for x in range(120, 480):
+            base_img.putpixel((x, y), (40, 90, 180))
+    b1 = io.BytesIO()
+    base_img.save(b1, format="PNG")
+
+    b2 = io.BytesIO()
+    base_img.resize((300, 400)).save(b2, format="JPEG", quality=85)
+
+    single_bytes = render_product_card({"title": "Одинаковые фото"}, [b1.getvalue()])
+    deduped_bytes = render_product_card({"title": "Одинаковые фото"}, [b1.getvalue(), b2.getvalue()])
+    assert deduped_bytes == single_bytes  # отсеяли дубль и перешли в чистый 1-фото режим
+
+    with Image.open(io.BytesIO(deduped_bytes)) as img:
+        # Итоговая высота соответствует 1-фото режиму (photo_height=820 -> 914px вместо 874px в 2-фото режиме)
+        assert img.height == 914
+
+
+def test_carousel_right_slot_fills_full_photo_height_when_photos_differ() -> None:
+    # Два совершенно разных фото (красное и синее), правое должно занять всю высоту 780px (без сжатия в квадратик)
+    img1 = _img_bytes((210, 45, 45), size=(600, 800))
+    img2 = _img_bytes((30, 110, 220), size=(800, 400))  # широкое 2-е фото тоже тянется на всю высоту правого слота
+    raw = render_product_card({"brand": "Test", "title": "Два разных фото"}, [img1, img2])
+    with Image.open(io.BytesIO(raw)) as img:
+        # Правый слот начинается с x = 16 + round(808*0.72) + 12 = 610, проверяем x=760 вверху и внизу (y=36 и y=770)
+        top_right = img.getpixel((760, 36))
+        bottom_right = img.getpixel((760, 770))
+        assert top_right[2] > 170 and top_right[0] < 80
+        assert bottom_right[2] > 170 and bottom_right[0] < 80
