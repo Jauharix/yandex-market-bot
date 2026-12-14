@@ -567,3 +567,87 @@ async def test_linking_by_sku_id_ware_md5_and_title_brand_fallback() -> None:
     assert cands[0].brand == "AULA"
     assert cands[0].bought_count == 662
     assert cands[0].bought_text == "662 купили"
+
+
+async def test_search_yandex_deals_captures_fetch_html_and_matches_mismatched_ids_and_promo(monkeypatch) -> None:
+    import yandex_connector.server as ys
+    from deal_finder import search_yandex_deals
+    from postcard import build_cozy_caption
+    from scraper import extract_valid_promo_code
+
+    # Проверка фильтрации промокодов: валидные vs технические promoKey/UUID/хэши
+    assert extract_valid_promo_code("NOV500") == "NOV500"
+    assert extract_valid_promo_code("SALE15") == "SALE15"
+    assert extract_valid_promo_code("promoKey") == ""
+    assert extract_valid_promo_code("550e8400-e29b-41d4-a716-446655440000") == ""
+    assert extract_valid_promo_code("a1b2c3d4e5f60718") == ""
+
+    # Имитация реального продакшн-дампа:
+    # Товар 1: в JSON skuId=5866339473 (в выдаче modelId=4865384292), совпадает по названию + 2 фото + промокод
+    # Товар 2: в JSON вообще другой ID, но совпадает по (rating=4.8, reviews_count=1240) + общим словам названия
+    prod_html = """
+    <html><body>
+      <article data-zone-name="snippet-card" data-zone-data="{&quot;skuId&quot;:&quot;5866339473&quot;,&quot;brandName&quot;:&quot;Pragma&quot;,&quot;purchaseCount&quot;:&quot;5907&quot;,&quot;title&quot;:&quot;Швабра с отжимом и ведром Pragma Spin Mop&quot;,&quot;promoCodeSnippet&quot;:{&quot;promoKey&quot;:&quot;a1b2c3d4e5f60718&quot;,&quot;promocodeText&quot;:&quot;NOV500&quot;},&quot;pictures&quot;:[{&quot;url&quot;:&quot;//avatars.mds.yandex.net/get-mpic/111/orig&quot;},{&quot;url&quot;:&quot;//avatars.mds.yandex.net/get-mpic/222/orig&quot;}]}">
+        <a href="/card/shvabra-pragma/5866339473">Швабра с отжимом</a>
+      </article>
+      <article data-zone-name="snippet-card" data-zone-data="{&quot;itemId&quot;:&quot;999999999&quot;,&quot;brandName&quot;:&quot;Tuvio&quot;,&quot;purchaseCount&quot;:&quot;3420&quot;,&quot;rating&quot;:4.8,&quot;gradesCount&quot;:1240,&quot;title&quot;:&quot;Аэрогриль Tuvio Digital 5L&quot;,&quot;promoCodeSnippet&quot;:{&quot;code&quot;:&quot;550e8400-e29b-41d4-a716-446655440000&quot;}}">
+      </article>
+    </body></html>
+    """
+
+    async def fake_fetch_html(url: str, label: str, ctx=None) -> str:
+        assert "lr=213" in url
+        return prod_html
+
+    async def fake_yandex_search(query: str, page: int = 1, limit: int = 12, ctx=None):
+        await ys._fetch_html("https://market.yandex.ru/search?text=pragma", "yandex_search", ctx)
+        return {
+            "items": [
+                {
+                    "product_id": "4865384292",
+                    "title": "Швабра с отжимом и ведром Pragma Spin Mop",
+                    "price_rub": 1990.0,
+                    "price_old_rub": 2990.0,
+                    "rating": 4.9,
+                    "rating_count": 3100,
+                    "url": "https://market.yandex.ru/card/shvabra/4865384292",
+                    "image": "https://avatars.mds.yandex.net/get-mpic/111/orig",
+                },
+                {
+                    "product_id": "777000111",
+                    "title": "Аэрогриль Tuvio Digital 5L чёрный",
+                    "price_rub": 4990.0,
+                    "price_old_rub": 6990.0,
+                    "rating": 4.8,
+                    "rating_count": 1240,
+                    "url": "https://market.yandex.ru/card/tuvio/777000111",
+                    "image": "https://avatars.mds.yandex.net/get-mpic/333/orig",
+                },
+            ]
+        }
+
+    monkeypatch.setattr(ys, "_fetch_html", fake_fetch_html)
+    monkeypatch.setattr(ys, "yandex_search", fake_yandex_search)
+
+    cfg = make_config(yandex_region_id=213, default_promo_code="DEFAULT10")
+    cands = await search_yandex_deals("швабра", cfg)
+    assert len(cands) == 2
+
+    mop = cands[0]
+    assert mop.bought_count == 5907
+    assert mop.brand == "Pragma"
+    assert mop.promo_code == "NOV500"
+    assert len(mop.images) >= 2
+    assert "https://avatars.mds.yandex.net/get-mpic/222/orig" in mop.images
+    # Промокод продавца имеет приоритет над DEFAULT_PROMO_CODE
+    info = mop.as_post_info(promo_code=cfg.default_promo_code)
+    assert info["promo_code"] == "NOV500"
+    caption = build_cozy_caption(info, "https://market.yandex.ru/cc/MOP1")
+    assert "NOV500" in caption
+    assert "DEFAULT10" not in caption
+
+    grill = cands[1]
+    assert grill.bought_count == 3420
+    assert grill.brand == "Tuvio"
+    assert grill.promo_code == ""  # UUID отфильтрован
+    assert grill.as_post_info(promo_code="DEFAULT10")["promo_code"] == "DEFAULT10"

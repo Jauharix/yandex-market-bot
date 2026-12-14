@@ -49,7 +49,7 @@ def test_render_mobile_card_white_bg_two_photos_carousel() -> None:
     assert raw[:8] == b"\x89PNG\r\n\x1a\n"
     with Image.open(io.BytesIO(raw)) as img:
         assert img.width == 840
-        assert img.height > 880
+        assert img.width / img.height >= 0.78
         # Проверяем чистый белый фон по краям (без серой рамки)
         assert img.getpixel((2, 2)) == (255, 255, 255)
         assert img.getpixel((837, img.height - 3)) == (255, 255, 255)
@@ -70,7 +70,7 @@ def test_render_mobile_card_single_photo_3_4_never_crops_top() -> None:
     )
     with Image.open(io.BytesIO(raw)) as img:
         assert img.width == 840
-        assert img.height >= 1100  # портретная 3:4 область фото (~1077px)
+        assert img.width / img.height >= 0.78
         # Верхняя красная полоса (y=pad+10=26, x=420) должна остаться на месте и не быть обрезанной
         top_px = img.getpixel((420, 26))
         assert top_px[0] > 180 and top_px[1] < 60 and top_px[2] < 60
@@ -95,9 +95,10 @@ def test_render_mobile_card_horizontal_photo_contained_without_side_crop() -> No
         assert img.format == "JPEG"
         assert img.width == 840
         assert img.getpixel((2, 2)) == (255, 255, 255)
-        # По вертикальному центру (y=554) и у левого/правого краёв (x=24, x=815) объект целиком вписан
-        left_px = img.getpixel((24, 554))
-        right_px = img.getpixel((815, 554))
+        # По вертикальному центру (y=426) и у левого/правого краёв (x=24, x=815) объект целиком вписан
+        assert img.width / img.height >= 0.78
+        left_px = img.getpixel((24, 426))
+        right_px = img.getpixel((815, 426))
         assert left_px[0] < 100 and left_px[2] > 150
         assert right_px[0] < 100 and right_px[2] > 150
 

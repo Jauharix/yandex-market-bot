@@ -30,6 +30,7 @@ from market_research import _as_float, _get, best_offer
 from scraper import (
     extract_ids_from_url,
     extract_search_extras_from_html,
+    extract_valid_promo_code,
     infer_brand_from_title,
     is_stub_title,
     normalize_title_key,
@@ -70,6 +71,7 @@ class DealCandidate:
     reviews_count: int = 0
     bought_count: int | None = None
     bought_text: str = ""
+    promo_code: str = ""
     images: list[str] = field(default_factory=list)
     wb_price: float | None = None
     ozon_price: float | None = None
@@ -95,7 +97,7 @@ class DealCandidate:
             "reviews_count": self.reviews_count,
             "bought_count": self.bought_count,
             "bought_text": self.bought_text,
-            "promo_code": promo_code,
+            "promo_code": self.promo_code or promo_code,
             "photo_url": self.images[0] if self.images else "",
             "images": list(self.images[:2]),
             "verified_discount_pct": round(self.discount_pct, 1),
@@ -243,6 +245,11 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
         brand = str(raw_brand).strip()
 
     bought_count, bought_text = _extract_bought_info(item)
+    promo_code = ""
+    for pk in ("promocodeText", "promoCode", "promocode", "promo_code"):
+        promo_code = extract_valid_promo_code(_get(item, pk))
+        if promo_code:
+            break
 
     return DealCandidate(
         product_id=product_id,
@@ -259,6 +266,7 @@ def _parse_item_to_candidate(item: Any, *, category: str = "", query: str = "") 
         reviews_count=reviews_count,
         bought_count=bought_count,
         bought_text=bought_text,
+        promo_code=promo_code,
         images=_extract_images(item),
         category=category,
         query=query,
@@ -412,7 +420,7 @@ def _yandex_search_session(
     region_id: int = 213,
     html_sink: list[str] | None = None,
 ) -> Iterator[None]:
-    """Переиспользует cookies в yandex_connector, фиксирует регион (lr / yandex_gid) и собирает уже загруженный HTML."""
+    """Переиспользует cookies в yandex_connector, фиксирует регион (lr / yandex_gid) и перехватывает HTML (_fetch_html + send)."""
     try:
         import yandex_connector.server as ys
     except ImportError:
@@ -420,48 +428,86 @@ def _yandex_search_session(
         return
 
     original_build = getattr(ys, "build_client", None)
-    if original_build is None:
+    original_fetch_html = getattr(ys, "_fetch_html", None)
+    if original_build is None and original_fetch_html is None:
         yield
         return
 
     jar = httpx.Cookies()
     jar.set("yandex_gid", str(region_id), domain=".yandex.ru", path="/")
 
-    def build_with_session(**kwargs: Any) -> httpx.AsyncClient:
-        headers = dict(kwargs.pop("headers", None) or {})
-        headers.setdefault("Cookie", f"yandex_gid={region_id}")
-        client = original_build(headers=headers, **kwargs)
-        client.cookies = jar
-        orig_send = client.send
+    if original_build is not None:
+        def build_with_session(**kwargs: Any) -> httpx.AsyncClient:
+            headers = dict(kwargs.pop("headers", None) or {})
+            headers.setdefault("Cookie", f"yandex_gid={region_id}")
+            client = original_build(headers=headers, **kwargs)
+            client.cookies = jar
+            orig_send = client.send
 
-        async def wrapped_send(request: httpx.Request, **send_kwargs: Any) -> httpx.Response:
-            target_url = _inject_region_lr(str(request.url), region_id)
-            if target_url != str(request.url):
-                request = httpx.Request(
-                    method=request.method,
-                    url=target_url,
-                    headers=request.headers,
-                    content=request.content,
-                )
-            resp = await orig_send(request, **send_kwargs)
-            if html_sink is not None and resp.status_code == 200 and "/search" in str(request.url):
-                try:
-                    html_sink.append(resp.text)
-                except Exception:
-                    pass
-            return resp
+            async def wrapped_send(request: httpx.Request, **send_kwargs: Any) -> httpx.Response:
+                target_url = _inject_region_lr(str(request.url), region_id)
+                if target_url != str(request.url):
+                    request = httpx.Request(
+                        method=request.method,
+                        url=target_url,
+                        headers=request.headers,
+                        content=request.content,
+                    )
+                resp = await orig_send(request, **send_kwargs)
+                if html_sink is not None and resp.status_code == 200 and "/search" in str(request.url):
+                    try:
+                        body_txt = resp.text
+                        if body_txt and body_txt not in html_sink:
+                            html_sink.append(body_txt)
+                    except Exception:
+                        pass
+                return resp
 
-        client.send = wrapped_send  # type: ignore[method-assign]
-        return client
+            client.send = wrapped_send  # type: ignore[method-assign]
+            return client
 
-    ys.build_client = build_with_session
+        ys.build_client = build_with_session
+
+    if original_fetch_html is not None:
+        async def wrapped_fetch_html(url: str, label: str, ctx: Any = None) -> str:
+            target_url = _inject_region_lr(url, region_id)
+            body = await original_fetch_html(target_url, label, ctx)
+            if html_sink is not None and isinstance(body, str) and body and "/search" in target_url:
+                if body not in html_sink:
+                    html_sink.append(body)
+            return body
+
+        ys._fetch_html = wrapped_fetch_html  # type: ignore[assignment]
+
     try:
         yield
     finally:
-        ys.build_client = original_build
+        if original_build is not None:
+            ys.build_client = original_build
+        if original_fetch_html is not None:
+            ys._fetch_html = original_fetch_html
 
 
 _reuse_yandex_cookies = _yandex_search_session
+
+
+def _title_words(text: str) -> set[str]:
+    norm = normalize_title_key(text)
+    if norm.startswith("title:"):
+        norm = norm[len("title:") :]
+    return {w for w in norm.split() if len(w) >= 3 and w not in _STOP_WORDS}
+
+
+def _merge_matched_dict(target: dict[str, Any], source: dict[str, Any]) -> None:
+    for field_name, val in source.items():
+        if field_name == "images" and isinstance(val, list):
+            existing = list(target.get("images") or [])
+            for u in val:
+                if u and u not in existing:
+                    existing.append(u)
+            target["images"] = existing[:3]
+        elif val and not target.get(field_name):
+            target[field_name] = val
 
 
 def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -> None:
@@ -470,13 +516,12 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
     extras_by_key: dict[str, dict[str, Any]] = {}
     for page_html in html_pages:
         for key, info in extract_search_extras_from_html(page_html).items():
-            target = extras_by_key.setdefault(key, {})
-            for k, v in info.items():
-                if v and not target.get(k):
-                    target[k] = v
+            _merge_matched_dict(extras_by_key.setdefault(key, {}), info)
 
     title_entries = [
-        (k, info) for k, info in extras_by_key.items() if k.startswith("title:")
+        (k, info, _title_words(k))
+        for k, info in extras_by_key.items()
+        if k.startswith("title:")
     ]
 
     for cand in candidates:
@@ -492,22 +537,32 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
             lookup_keys.append(t_key)
 
         matched: dict[str, Any] = {}
+        # 1. Точное сопоставление по ID или точному нормализованному названию
         for lk in lookup_keys:
             if lk in extras_by_key:
-                for field_name, val in extras_by_key[lk].items():
-                    if val and not matched.get(field_name):
-                        matched[field_name] = val
+                _merge_matched_dict(matched, extras_by_key[lk])
 
-        # Фолбэк по префиксу нормализованного названия, если в выдаче усечённый заголовок
-        if t_key and (not matched.get("brand") or not matched.get("bought_count")):
+        cand_words = _title_words(cand.title)
+
+        # 2. Сопоставление по названию (подстрока >= 12 символов или >= 4 общих значимых слова)
+        if t_key and (not matched.get("bought_count") or not matched.get("brand") or len(matched.get("images") or []) < 2):
             raw_norm = t_key[len("title:") :]
-            if len(raw_norm) >= 12:
-                for ek, info in title_entries:
-                    other = ek[len("title:") :]
-                    if raw_norm in other or other in raw_norm:
-                        for field_name, val in info.items():
-                            if val and not matched.get(field_name):
-                                matched[field_name] = val
+            for ek, info, e_words in title_entries:
+                other = ek[len("title:") :]
+                if (len(raw_norm) >= 12 and (raw_norm in other or other in raw_norm)) or (
+                    len(cand_words & e_words) >= 4
+                ):
+                    _merge_matched_dict(matched, info)
+
+        # 3. Резервное сопоставление по (round(rating, 1), reviews_count) + >= 2 общих слова (или без title у виджета)
+        if cand.rating > 0 and cand.reviews_count > 0 and not matched.get("bought_count"):
+            rg_key = f"rg:{round(cand.rating, 1):.1f}:{cand.reviews_count}"
+            rg_info = extras_by_key.get(rg_key)
+            if rg_info:
+                rg_title = str(rg_info.get("title") or "")
+                rg_words = _title_words(rg_title)
+                if not rg_words or len(cand_words & rg_words) >= 2:
+                    _merge_matched_dict(matched, rg_info)
 
         if matched:
             if not cand.brand and matched.get("brand"):
@@ -518,6 +573,13 @@ def _apply_html_extras(candidates: list[DealCandidate], html_pages: list[str]) -
                 cand.bought_text = str(matched["bought_text"])
             elif cand.bought_count and not cand.bought_text:
                 cand.bought_text = f"{cand.bought_count} купили"
+            if not cand.promo_code and matched.get("promo_code"):
+                cand.promo_code = str(matched["promo_code"])
+            if matched.get("images"):
+                for img_u in matched["images"]:
+                    if img_u and img_u not in cand.images:
+                        cand.images.append(img_u)
+                cand.images = cand.images[:3]
 
         if not cand.brand:
             cand.brand = infer_brand_from_title(cand.title)
@@ -531,8 +593,9 @@ async def search_yandex_deals(
     search_fn: SearchFn | None = None,
     html_pages: list[str] | None = None,
 ) -> list[DealCandidate]:
-    """Вызывает yandex_search из ru-marketplace-mcp (in-process, read-only)."""
-    if search_fn is None:
+    """Вызывает yandex_search из ru-marketplace-mcp (in-process, read-only) и всегда перехватывает HTML."""
+    use_builtin_search = search_fn is None
+    if use_builtin_search:
         try:
             from yandex_connector.server import yandex_search as _yandex_search
         except ImportError as exc:
@@ -540,11 +603,20 @@ async def search_yandex_deals(
             return []
         search_fn = _yandex_search
 
+    captured_pages: list[str] = []
+    region_id = getattr(config, "yandex_region_id", 213)
     try:
-        raw = await asyncio.wait_for(
-            search_fn(query, limit=max(5, config.compare_per_source_limit)),
-            timeout=config.price_check_timeout,
-        )
+        if use_builtin_search:
+            with _yandex_search_session(region_id=region_id, html_sink=captured_pages):
+                raw = await asyncio.wait_for(
+                    search_fn(query, limit=max(5, config.compare_per_source_limit)),
+                    timeout=config.price_check_timeout,
+                )
+        else:
+            raw = await asyncio.wait_for(
+                search_fn(query, limit=max(5, config.compare_per_source_limit)),
+                timeout=config.price_check_timeout,
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("yandex_search(%s) ошибка: %s", query, exc)
         return []
@@ -557,7 +629,10 @@ async def search_yandex_deals(
 
     raw_html = str(_get(raw, "html", "") or "")
     pages = list(html_pages or [])
-    if raw_html:
+    for page in captured_pages:
+        if page and page not in pages:
+            pages.append(page)
+    if raw_html and raw_html not in pages:
         pages.append(raw_html)
     _apply_html_extras(candidates, pages)
     for cand in candidates:

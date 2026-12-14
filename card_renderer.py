@@ -395,13 +395,15 @@ def render_product_card(
             if decoded is not None:
                 decoded_imgs.append(decoded)
 
-    # Портретная пропорция 3:4: для 1 фото на всю ширину (~1077px), для карусели из 2 фото под 72% левый слот (~776px)
+    # Компактные пропорции карточки (width/height >= 0.78, без серых полос Telegram по бокам):
+    # - при 2 фото (карусель 72% + 26%) высота области фото = 780 px
+    # - при 1 фото высота области фото ограничена 820 px (contain на белом фоне без обрезки верха)
     if len(decoded_imgs) >= 2:
         left_w = int(round(content_width * 0.72))
-        photo_height = int(round(left_w * 4 / 3))
+        photo_height = 780
     else:
         left_w = content_width
-        photo_height = int(round(content_width * 4 / 3))
+        photo_height = 820
 
     bold_font = _load_font(28, bold=True)
     regular_font = _load_font(28, bold=False)
@@ -427,10 +429,10 @@ def render_product_card(
     total_height = pad + photo_height + 20 + title_h + meta_gap + meta_h + bottom_pad
     base = Image.new("RGBA", (width, total_height), (*_CARD_BG, 255))
 
-    # Верхняя область фото 3:4: 2 фото (эффект карусели) или 1 фото без обрезки верха
+    # Верхняя область фото: 2 фото (карусель без обрезки верха) или 1 фото (contain на белом фоне без обрезки верха)
     if len(decoded_imgs) >= 2:
         right_w = width - (pad + left_w + photo_gap)
-        slot_1 = _fit_photo_slot(decoded_imgs[0], (left_w, photo_height), radius=radius, right_rounded=True, crop_to_fill=False)
+        slot_1 = _fit_photo_slot(decoded_imgs[0], (left_w, photo_height), radius=radius, right_rounded=True, crop_to_fill=True)
         slot_2 = _fit_photo_slot(decoded_imgs[1], (right_w, photo_height), radius=radius, right_rounded=False, crop_to_fill=True)
         base.alpha_composite(slot_1, (pad, pad))
         base.alpha_composite(slot_2, (pad + left_w + photo_gap, pad))
@@ -440,7 +442,7 @@ def render_product_card(
             (content_width, photo_height),
             radius=radius,
             right_rounded=True,
-            crop_to_fill=True,
+            crop_to_fill=False,
         )
         base.alpha_composite(slot_1, (pad, pad))
 

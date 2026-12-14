@@ -140,6 +140,49 @@ def infer_brand_from_title(title: str) -> str:
     return ""
 
 
+_PROMO_STOP_WORDS = frozenset(
+    {
+        "promokey", "promocode", "promo", "promos", "discount", "voucher", "coupon",
+        "default", "null", "none", "true", "false", "undefined", "unknown", "active",
+        "expired", "market", "yandex", "price", "value", "code", "text", "item",
+    }
+)
+
+
+def extract_valid_promo_code(raw: Any) -> str:
+    """Фильтрует мусор и возвращает только человекочитаемый промокод (4..24 символа без пробелов)."""
+    if raw is None or isinstance(raw, (bool, dict, list)):
+        return ""
+    code = str(raw).strip()
+    if not code or len(code) < 4 or len(code) > 24:
+        return ""
+    if any(ch.isspace() for ch in code):
+        return ""
+    if not re.fullmatch(r"[A-Za-zА-Яа-яЁё0-9_-]{4,24}", code):
+        return ""
+    low = code.lower()
+    if low in _PROMO_STOP_WORDS:
+        return ""
+    # Отсекаем UUID и длинные hex-хэши / чисто числовые технические ID
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", low):
+        return ""
+    if re.fullmatch(r"[0-9a-f]{12,}", low):
+        return ""
+    if code.isdigit() and len(code) > 8:
+        return ""
+    # Технические snake_case / camelCase идентификаторы вроде "promo_key_1" или "promoCode"
+    if "_" in code and code == low:
+        return ""
+    if re.fullmatch(r"[a-z]+(?:[A-Z][a-zA-Z]*)+", code):
+        return ""
+    # Обычное английское слово в нижнем регистре без цифр чаще является тех. значением, чем промокодом
+    if code.islower() and not any(ch.isdigit() for ch in code):
+        return ""
+    if not any(ch.isalpha() for ch in code) and len(code) < 5:
+        return ""
+    return code
+
+
 def normalize_title_key(title: str) -> str:
     """Нормализует название товара для надёжного сопоставления с HTML-дампом."""
     clean = re.sub(r"[^\w\s]", " ", (title or "").lower())
@@ -155,7 +198,11 @@ def extract_ids_from_url(url: str) -> list[str]:
     for m in re.finditer(r"/(?:card|product--[^/]+|offer)/(?:[^/?#]+/)?(\d{5,})", url):
         if m.group(1) not in ids:
             ids.append(m.group(1))
-    for m in re.finditer(r"[?&](?:productId|skuId|market_sku|marketSku|sku|modelid)=(\d{5,})", url, re.IGNORECASE):
+    for m in re.finditer(
+        r"[?&](?:productId|modelId|model_id|skuId|market_sku|marketSku|itemId|item_id|sku|modelid)=(\d{5,})",
+        url,
+        re.IGNORECASE,
+    ):
         if m.group(1) not in ids:
             ids.append(m.group(1))
     return ids
@@ -200,8 +247,91 @@ def _extract_bought_from_node(node: dict[str, Any]) -> tuple[int | None, str]:
     return bought_count, bought_text
 
 
+def _extract_promo_from_node(node: dict[str, Any]) -> str:
+    for key in ("promocodeText", "promoCode", "promocode"):
+        code = extract_valid_promo_code(node.get(key))
+        if code:
+            return code
+    for container_key in ("promoCodeSnippet", "promocodeItem", "promo", "promos"):
+        sub = node.get(container_key)
+        items = sub if isinstance(sub, list) else ([sub] if isinstance(sub, dict) else [])
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            for field_key in ("promocodeText", "promoCode", "promocode", "code"):
+                code = extract_valid_promo_code(entry.get(field_key))
+                if code:
+                    return code
+    return ""
+
+
+def _normalize_mpic_url(raw_url: str) -> str:
+    u = str(raw_url or "").strip()
+    if u.startswith("//"):
+        u = f"https:{u}"
+    if not u.startswith(("http://", "https://")):
+        return ""
+    return u
+
+
+def _extract_images_from_node(node: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            u = _normalize_mpic_url(val)
+            if u and ("get-mpic" in u or "avatars.mds.yandex.net" in u) and u not in urls:
+                urls.append(u)
+        elif isinstance(val, dict):
+            for k in ("url", "src", "href", "original", "preview"):
+                if val.get(k):
+                    _add(val.get(k))
+        elif isinstance(val, list):
+            for item in val:
+                _add(item)
+
+    for key in ("pictures", "photos", "gallery", "images", "image", "picture", "photo"):
+        if node.get(key):
+            _add(node.get(key))
+    return urls[:3]
+
+
+def _extract_rating_reviews_title(node: dict[str, Any]) -> tuple[float | None, int | None, str]:
+    rating_val: float | None = None
+    for rk in ("rating", "preciseRating"):
+        raw_r = node.get(rk)
+        if raw_r is not None and not isinstance(raw_r, (dict, list, bool)):
+            try:
+                num = float(str(raw_r).replace(",", "."))
+                if 0 < num <= 5.0:
+                    rating_val = round(num, 1)
+                    break
+            except ValueError:
+                pass
+
+    reviews_val: int | None = None
+    for gk in ("gradesCount", "ratingCount", "reviewsCount", "opinions", "rating_count", "reviews_count"):
+        raw_g = node.get(gk)
+        if raw_g is not None and not isinstance(raw_g, (dict, list, bool)):
+            try:
+                num_g = int(float(str(raw_g).replace(" ", "")))
+                if num_g > 0:
+                    reviews_val = num_g
+                    break
+            except ValueError:
+                pass
+
+    title_val = ""
+    for tk in ("title", "rawTitle", "name"):
+        raw_t = node.get(tk)
+        if isinstance(raw_t, str) and len(raw_t.strip()) >= 4:
+            title_val = re.sub(r"\s+", " ", raw_t.strip())
+            break
+    return rating_val, reviews_val, title_val
+
+
 def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]:
-    """Извлекает из HTML выдачи market.yandex.ru/search purchaseCount/bought_count и brandName/brand."""
+    """Извлекает из HTML выдачи market.yandex.ru/search purchaseCount, brandName, promo_code, фото и ID."""
     if not page_html:
         return {}
 
@@ -209,7 +339,18 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
     decoded = html.unescape(page_html)
     extras: dict[str, dict[str, Any]] = {}
 
-    def _merge(key: str, *, brand: str = "", bought_count: int | None = None, bought_text: str = "") -> None:
+    def _merge(
+        key: str,
+        *,
+        brand: str = "",
+        bought_count: int | None = None,
+        bought_text: str = "",
+        promo_code: str = "",
+        images: list[str] | None = None,
+        rating: float | None = None,
+        reviews_count: int | None = None,
+        title: str = "",
+    ) -> None:
         if not key:
             return
         entry = extras.setdefault(key, {})
@@ -219,12 +360,27 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
             entry["bought_count"] = bought_count
         if bought_text and not entry.get("bought_text"):
             entry["bought_text"] = bought_text
+        if promo_code and not entry.get("promo_code"):
+            entry["promo_code"] = promo_code
+        if images:
+            existing_imgs = list(entry.get("images") or [])
+            for img_u in images:
+                if img_u and img_u not in existing_imgs:
+                    existing_imgs.append(img_u)
+            entry["images"] = existing_imgs[:3]
+        if rating and not entry.get("rating"):
+            entry["rating"] = rating
+        if reviews_count and not entry.get("reviews_count"):
+            entry["reviews_count"] = reviews_count
+        if title and not entry.get("title"):
+            entry["title"] = title
 
     def _keys_for_node(node: dict[str, Any]) -> list[str]:
         keys: list[str] = []
         for k in (
-            "productId", "product_id", "skuId", "sku_id",
-            "marketSku", "market_sku", "sku", "wareMd5", "ware_md5",
+            "productId", "product_id", "modelId", "model_id",
+            "skuId", "sku_id", "marketSku", "market_sku",
+            "itemId", "item_id", "sku", "wareMd5", "ware_md5",
         ):
             val = str(node.get(k) or "").strip()
             if val and val not in keys:
@@ -244,6 +400,11 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
                 t_norm = normalize_title_key(t_val)
                 if t_norm and t_norm not in keys:
                     keys.append(t_norm)
+        r_val, g_val, _ = _extract_rating_reviews_title(node)
+        if r_val and g_val:
+            rg_key = f"rg:{r_val:.1f}:{g_val}"
+            if rg_key not in keys:
+                keys.append(rg_key)
         return keys
 
     def _walk(node: Any, parent_keys: list[str] | None = None) -> None:
@@ -259,15 +420,28 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
 
         brand_name = _extract_brand_from_node(node)
         bought_count, bought_text = _extract_bought_from_node(node)
-        if active_keys and (brand_name or bought_count or bought_text):
+        promo_code = _extract_promo_from_node(node)
+        images = _extract_images_from_node(node)
+        r_val, g_val, t_val = _extract_rating_reviews_title(node)
+        if active_keys and (brand_name or bought_count or bought_text or promo_code or images):
             for k in active_keys:
-                _merge(k, brand=brand_name, bought_count=bought_count, bought_text=bought_text)
+                _merge(
+                    k,
+                    brand=brand_name,
+                    bought_count=bought_count,
+                    bought_text=bought_text,
+                    promo_code=promo_code,
+                    images=images,
+                    rating=r_val,
+                    reviews_count=g_val,
+                    title=t_val,
+                )
 
         for val in node.values():
             if isinstance(val, (dict, list)):
                 _walk(val, active_keys)
 
-    # 1. Разбор JSON из <script> и data-zone-data / data-apiary-patch / <noframes>
+    # 1. Разбор JSON из <script>, <noframes> и data-zone-data / data-apiary-patch
     json_blobs: list[str] = []
     json_blobs.extend(re.findall(r"<script[^>]*>(.*?)</script>", decoded, re.IGNORECASE | re.DOTALL))
     json_blobs.extend(re.findall(r"<noframes[^>]*>(.*?)</noframes>", decoded, re.IGNORECASE | re.DOTALL))
@@ -279,7 +453,11 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         )
     )
 
-    markers = ("purchaseCount", "brandName", "vendorName", "ordersCount", "boughtCount", "soldCount", "productId")
+    markers = (
+        "purchaseCount", "brandName", "vendorName", "ordersCount",
+        "boughtCount", "soldCount", "productId", "modelId", "skuId",
+        "promocodeText", "promoCode", "promocode", "promoCodeSnippet",
+    )
     for raw_blob in json_blobs:
         stripped = raw_blob.strip()
         if not stripped or "{" not in stripped:
@@ -296,14 +474,13 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
             except Exception:
                 continue
 
-    # 2. Оконный разбор JSON-фрагментов вокруг "purchaseCount" / "brandName" / "vendorName"
-    # Не выходим за границы текущего сниппета (</article> / соседнего productId), чтобы не смешивать соседние карточки
+    # 2. Оконный разбор JSON-фрагментов вокруг ключевых маркеров без смешивания соседних карточек
     for m in re.finditer(
-        r'"(?:purchaseCount|ordersCount|boughtCount|soldCount|brandName|vendorName)"\s*:\s*"?([^",}\]]+)"?',
+        r'"(?:purchaseCount|ordersCount|boughtCount|soldCount|brandName|vendorName|promocodeText|promoCode|promocode)"\s*:\s*"?([^",}\]]+)"?',
         decoded,
     ):
-        left_bound = max(0, m.start() - 700)
-        right_bound = min(len(decoded), m.end() + 700)
+        left_bound = max(0, m.start() - 800)
+        right_bound = min(len(decoded), m.end() + 800)
 
         prev_article = decoded.rfind("<article", left_bound, m.start())
         if prev_article != -1:
@@ -315,10 +492,13 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         window = decoded[left_bound:right_bound]
         rel_pos = m.start() - left_bound
 
-        # Находим ближайшие границы одного JSON-объекта без смешивания нескольких товаров
-        pids = list(re.finditer(r'"(?:productId|product_id|skuId|sku_id|marketSku|market_sku)"\s*:\s*"?(\d{5,})"?', window))
+        pids = list(
+            re.finditer(
+                r'"(?:productId|product_id|modelId|model_id|skuId|sku_id|marketSku|market_sku|itemId|item_id)"\s*:\s*"?(\d{5,})"?',
+                window,
+            )
+        )
         if len(pids) > 1:
-            # Оставляем только участок вокруг ближайшего к маркеру productId
             nearest = min(pids, key=lambda pm: abs(pm.start() - rel_pos))
             sorted_pids = sorted(pids, key=lambda pm: pm.start())
             idx = sorted_pids.index(nearest)
@@ -328,7 +508,7 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
 
         found_keys: list[str] = []
         for km in re.finditer(
-            r'"(?:productId|product_id|skuId|sku_id|marketSku|market_sku|sku|id)"\s*:\s*"?(\d{5,})"?',
+            r'"(?:productId|product_id|modelId|model_id|skuId|sku_id|marketSku|market_sku|itemId|item_id|sku|id)"\s*:\s*"?(\d{5,})"?',
             window,
         ):
             if km.group(1) not in found_keys:
@@ -339,28 +519,63 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         for um in re.finditer(r'/(?:card|product--[^/]+)/(?:[^/"\'\s?]+/)?(\d{5,})', window):
             if um.group(1) not in found_keys:
                 found_keys.append(um.group(1))
+
+        win_title = ""
         for tm in re.finditer(r'"(?:title|rawTitle|name)"\s*:\s*"([^"]{5,160})"', window):
+            if not win_title:
+                win_title = re.sub(r"\s+", " ", tm.group(1).strip())
             t_norm = normalize_title_key(tm.group(1))
             if t_norm and t_norm not in found_keys:
                 found_keys.append(t_norm)
+
+        r_match = re.search(r'"(?:rating|preciseRating)"\s*:\s*"?([1-5](?:[.,]\d)?)"?', window)
+        g_match = re.search(r'"(?:gradesCount|ratingCount|reviewsCount|opinions)"\s*:\s*"?(\d+)"?', window)
+        win_rating = float(r_match.group(1).replace(",", ".")) if r_match else None
+        win_reviews = int(g_match.group(1)) if g_match else None
+        if win_rating and win_reviews:
+            rg_key = f"rg:{round(win_rating, 1):.1f}:{win_reviews}"
+            if rg_key not in found_keys:
+                found_keys.append(rg_key)
 
         if not found_keys:
             continue
 
         b_match = re.search(r'"(?:brandName|vendorName|brand|vendor)"\s*:\s*"([^"]{1,80})"', window)
         p_match = re.search(r'"(?:purchaseCount|ordersCount|boughtCount|soldCount)"\s*:\s*"?(\d+)"?', window)
+        promo_val = ""
+        for pm in re.finditer(
+            r'"(?:promocodeText|promoCode|promocode|code)"\s*:\s*"([^"]{4,24})"',
+            window,
+        ):
+            promo_val = extract_valid_promo_code(pm.group(1))
+            if promo_val:
+                break
+
+        win_imgs: list[str] = []
+        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-mpic/[^"\'\s<>\\]+', window):
+            u = _normalize_mpic_url(im.group(0))
+            if u and u not in win_imgs:
+                win_imgs.append(u)
+            if len(win_imgs) >= 3:
+                break
+
         brand_val = b_match.group(1).strip() if b_match else ""
         bought_val = parse_bought_count(p_match.group(1)) if p_match else None
-        if brand_val or bought_val:
+        if brand_val or bought_val or promo_val or win_imgs:
             for k in found_keys:
                 _merge(
                     k,
                     brand=brand_val,
                     bought_count=bought_val,
                     bought_text=f"{bought_val} купили" if bought_val else "",
+                    promo_code=promo_val,
+                    images=win_imgs,
+                    rating=round(win_rating, 1) if win_rating else None,
+                    reviews_count=win_reviews,
+                    title=win_title,
                 )
 
-    # 3. DOM-фолбэк: видимые строки вида "Оценок: (2.2K) · 10.7K купили" / "· 499 купили" строго внутри своей карточки
+    # 3. DOM-фолбэк: видимые строки вида "Оценок: (2.2K) · 10.7K купили" и картинки get-mpic строго внутри карточки
     for m_link in re.finditer(r'href=["\']([^"\']*/(?:card|product--[^/]+)/[^"\']+)["\']', decoded, re.IGNORECASE):
         link_ids = extract_ids_from_url(m_link.group(1))
         if not link_ids:
@@ -373,18 +588,28 @@ def extract_search_extras_from_html(page_html: str) -> dict[str, dict[str, Any]]
         next_art = decoded.find("</article>", m_link.end(), dom_end)
         if next_art != -1:
             dom_end = next_art
-        dom_win = re.sub(r"<[^>]+>", " ", decoded[dom_start:dom_end])
+        raw_dom = decoded[dom_start:dom_end]
+        dom_win = re.sub(r"<[^>]+>", " ", raw_dom)
         dom_win = re.sub(r"\s+", " ", dom_win)
+
+        dom_imgs: list[str] = []
+        for im in re.finditer(r'(?:https?:)?//avatars\.mds\.yandex\.net/get-mpic/[^"\'\s<>]+', raw_dom):
+            u = _normalize_mpic_url(im.group(0))
+            if u and u not in dom_imgs:
+                dom_imgs.append(u)
+            if len(dom_imgs) >= 3:
+                break
+
         m_bought = re.search(
             r"(?:·|\b)\s*((?:более\s+)?\d+(?:[.,]\d+)?\s*(?:тыс\.?|[kк])?\s*купили)",
             dom_win,
             re.IGNORECASE,
         )
-        if m_bought:
-            cnt = parse_bought_count(m_bought.group(1))
-            if cnt:
-                for pid in link_ids:
-                    _merge(pid, bought_count=cnt, bought_text=m_bought.group(1).strip())
+        cnt = parse_bought_count(m_bought.group(1)) if m_bought else None
+        b_txt = m_bought.group(1).strip() if m_bought else ""
+        if cnt or dom_imgs:
+            for pid in link_ids:
+                _merge(pid, bought_count=cnt, bought_text=b_txt, images=dom_imgs)
 
     return extras
 
