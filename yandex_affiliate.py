@@ -36,6 +36,8 @@ class AffiliateResult:
     price_rub: float | None = None
     discount_pct: float | None = None
     promise_rub: float | None = None
+    reward_rub: float | None = None
+    reward_pct: float | None = None
     stock_count: int | None = None
     raw_response: dict[str, Any] = field(default_factory=dict)
 
@@ -245,8 +247,37 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
     )
 
     raw_price = result.get("price") if result.get("price") is not None else link.get("price")
-    raw_promise = (
-        result.get("promise") if result.get("promise") is not None else link.get("promise")
+    raw_promise = next(
+        (
+            v
+            for v in (
+                result.get("promise"),
+                link.get("promise"),
+                result.get("reward"),
+                link.get("reward"),
+                result.get("partnerReward"),
+                link.get("partnerReward"),
+            )
+            if v is not None
+        ),
+        None,
+    )
+    raw_reward_pct = next(
+        (
+            v
+            for v in (
+                result.get("promisePercent"),
+                link.get("promisePercent"),
+                result.get("rewardPercent"),
+                link.get("rewardPercent"),
+                result.get("commissionPercent"),
+                link.get("commissionPercent"),
+                result.get("rate"),
+                link.get("rate"),
+            )
+            if v is not None
+        ),
+        None,
     )
     raw_discount = (
         result.get("discount")
@@ -275,8 +306,17 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
 
     price_rub = _extract_numeric(raw_price)
     promise_rub = _extract_numeric(raw_promise)
+    reward_pct = _extract_numeric(raw_reward_pct)
     discount_pct = _extract_numeric(raw_discount)
     stock_count = _extract_stock_count(raw_stock)
+
+    normalized_promise = promise_rub if promise_rub is not None and promise_rub >= 0 else None
+    normalized_reward_pct = reward_pct if reward_pct is not None and reward_pct >= 0 else None
+
+    if normalized_promise is None and normalized_reward_pct and normalized_reward_pct > 0 and price_rub and price_rub > 0:
+        normalized_promise = round(price_rub * normalized_reward_pct / 100.0, 2)
+    if (normalized_reward_pct is None or normalized_reward_pct == 0) and normalized_promise and normalized_promise > 0 and price_rub and price_rub > 0:
+        normalized_reward_pct = round(normalized_promise / price_rub * 100.0, 2)
 
     # Поле discount в Affiliate API v3 обычно приходит как % (если > 0 и <= 99) либо формат денег для potentialDiscount
     formatted_discount = ""
@@ -298,7 +338,9 @@ def parse_link_response(payload: dict[str, Any], fallback_erid: str = "") -> Aff
         stock_amount=_format_stock(raw_stock),
         price_rub=price_rub if price_rub and price_rub > 0 else None,
         discount_pct=discount_pct if discount_pct and discount_pct > 0 else None,
-        promise_rub=promise_rub if promise_rub is not None and promise_rub >= 0 else None,
+        promise_rub=normalized_promise,
+        reward_rub=normalized_promise,
+        reward_pct=normalized_reward_pct,
         stock_count=stock_count,
         raw_response=payload,
     )

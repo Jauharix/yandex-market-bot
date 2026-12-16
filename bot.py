@@ -144,7 +144,9 @@ def build_service_header(post: dict[str, Any]) -> str:
     parts: list[str] = []
     promise = str(post.get("promise") or "").strip()
     if promise:
-        parts.append(f"💰 {html.escape(promise)}")
+        rew_pct = post.get("reward_pct")
+        pct_str = f" ({float(rew_pct):.1f}%)" if rew_pct else ""
+        parts.append(f"💰 {html.escape(promise)}{pct_str}")
     stock = str(post.get("stock_amount") or "").strip()
     if stock:
         parts.append(f"Ост: {html.escape(stock)}")
@@ -294,6 +296,10 @@ async def build_and_render_cozy_post(
                     verified_discount_pct = round(api_res.discount_pct, 1)
             if api_res.promise:
                 info["promise"] = api_res.promise
+            if getattr(api_res, "reward_rub", None) is not None:
+                info["reward_rub"] = api_res.reward_rub
+            if getattr(api_res, "reward_pct", None) is not None:
+                info["reward_pct"] = api_res.reward_pct
             if api_res.stock_amount:
                 info["stock_amount"] = api_res.stock_amount
             if api_res.potential_discount:
@@ -343,6 +349,8 @@ async def build_and_render_cozy_post(
             "title": str(info.get("title") or ""),
             "price": str(info.get("price") or ""),
             "promise": str(info.get("promise") or ""),
+            "reward_rub": float(info.get("reward_rub") or 0.0),
+            "reward_pct": float(info.get("reward_pct") or 0.0),
             "potential_discount": str(info.get("potential_discount") or ""),
             "stock_amount": str(info.get("stock_amount") or ""),
             "description": str(info.get("description") or ""),
@@ -362,6 +370,15 @@ async def build_and_render_cozy_post(
             "reviews_count": int(info.get("reviews_count") or 0),
             "promo_code": promo,
         }
+    )
+    logger.info(
+        "Пост #%s создан (%s): price=%s ₽, discount=%.1f%%, reward_rub=%.2f ₽, reward_pct=%.2f%%",
+        post_id,
+        str(info.get("title") or "")[:40],
+        info.get("price") or "",
+        verified_discount_pct,
+        float(info.get("reward_rub") or 0.0),
+        float(info.get("reward_pct") or 0.0),
     )
     db.mark_product_seen(normalized_key, title=str(info.get("title") or ""))
     return post_id

@@ -683,8 +683,6 @@ def build_template_post(
         pros[0] = f"Цена в карточке: {price}"
     if discount:
         pros[1] = f"Скидка/выгода: {discount}"
-    elif promise:
-        pros[1] = f"Вознаграждение по партнёрке: {promise}"
     if stock:
         pros[2] = f"Остаток: {stock}"
     if note:

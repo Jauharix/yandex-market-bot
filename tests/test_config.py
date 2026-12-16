@@ -19,7 +19,8 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
                 "LLM_JSON_MODE", "LLM_ENABLE_FALLBACK", "API_RETRY_ATTEMPTS",
                 "API_RETRY_BACKOFF_SECONDS", "QUEUE_RETRY_DELAYS_MINUTES", "DAILY_DIGEST_HOUR",
                 "MARKETPLACE_SOURCES", "MIN_REAL_DISCOUNT_PCT", "MIN_RATING", "MIN_REVIEWS",
-                "REQUIRE_PRICE_CHECK", "POST_STYLE", "SHOW_AD_FOOTER"):
+                "REQUIRE_PRICE_CHECK", "POST_STYLE", "SHOW_AD_FOOTER",
+                "MIN_REWARD_RUB", "MIN_REWARD_PCT", "MIN_DISCOUNT_PCT", "MIN_PROMISE_RUB", "DEAL_MIN_PRICE"):
         monkeypatch.delenv(key, raising=False)
     cfg = load_config()
     assert cfg.llm_provider == "auto"
@@ -38,8 +39,13 @@ def test_load_config_defaults_no_openai_keys(monkeypatch) -> None:
     assert cfg.show_ad_footer is False
     assert cfg.direct_image_download is True
     assert cfg.max_discount_pct == 70.0
-    assert cfg.min_promise_rub == 50.0
-    assert cfg.deal_min_price == 1000
+    assert cfg.min_discount_pct == 30.0
+    assert cfg.min_rating == 4.5
+    assert cfg.min_reviews == 50
+    assert cfg.min_promise_rub == 70.0
+    assert cfg.min_reward_rub == 70.0
+    assert cfg.min_reward_pct == 10.0
+    assert cfg.deal_min_price == 300
     assert cfg.yandex_is_use_discount == "false"
     assert cfg.yandex_region_id == 213
 

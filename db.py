@@ -18,6 +18,8 @@ ALLOWED_POST_FIELDS = frozenset(
         "title",
         "price",
         "promise",
+        "reward_rub",
+        "reward_pct",
         "potential_discount",
         "stock_amount",
         "description",
@@ -52,6 +54,8 @@ _MIGRATION_COLUMNS = (
     ("title", "TEXT DEFAULT ''"),
     ("price", "TEXT DEFAULT ''"),
     ("promise", "TEXT DEFAULT ''"),
+    ("reward_rub", "REAL DEFAULT 0"),
+    ("reward_pct", "REAL DEFAULT 0"),
     ("potential_discount", "TEXT DEFAULT ''"),
     ("stock_amount", "TEXT DEFAULT ''"),
     ("description", "TEXT DEFAULT ''"),
@@ -115,6 +119,8 @@ class Database:
                     title TEXT DEFAULT '',
                     price TEXT DEFAULT '',
                     promise TEXT DEFAULT '',
+                    reward_rub REAL DEFAULT 0,
+                    reward_pct REAL DEFAULT 0,
                     potential_discount TEXT DEFAULT '',
                     stock_amount TEXT DEFAULT '',
                     description TEXT DEFAULT '',
@@ -211,6 +217,19 @@ class Database:
     def get_post(self, post_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_last_published_post(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, title, price, reward_rub, reward_pct, published_at
+                FROM posts
+                WHERE status = 'published'
+                ORDER BY COALESCE(published_at, created_at) DESC, id DESC
+                LIMIT 1
+                """
+            ).fetchone()
         return dict(row) if row else None
 
     def update_post(self, post_id: int, **fields: Any) -> None:

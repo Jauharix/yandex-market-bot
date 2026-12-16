@@ -70,10 +70,12 @@ class Config:
     # Автономный режим без LLM + параметры автопоиска и расписания (COZY SALE)
     llm_enabled: bool = False
     show_erid: bool = False
-    min_discount_pct: float = 25.0
+    min_discount_pct: float = 30.0
     max_discount_pct: float = 70.0
-    min_promise_rub: float = 50.0
-    deal_min_price: int = 1000
+    min_promise_rub: float = 70.0
+    min_reward_rub: float = 70.0
+    min_reward_pct: float = 10.0
+    deal_min_price: int = 300
     deal_max_price: int = 50000
     deal_queries_per_run: int = 3
     categories_path: str = "config/categories.json"
@@ -208,8 +210,8 @@ def load_config() -> Config:
             "MARKETPLACE_SOURCES", "wildberries,yandex_market,compare"
         ),
         min_real_discount_pct=_env_float("MIN_REAL_DISCOUNT_PCT", 15.0, 0.0),
-        min_rating=_env_float("MIN_RATING", 4.6, 0.0),
-        min_reviews=_env_int("MIN_REVIEWS", 30, 0),
+        min_rating=_env_float("MIN_RATING", 4.5, 0.0),
+        min_reviews=_env_int("MIN_REVIEWS", 50, 0),
         require_price_check=_env_bool("REQUIRE_PRICE_CHECK", True),
         compare_per_source_limit=_env_int("COMPARE_PER_SOURCE_LIMIT", 5, 1),
         price_check_timeout=_env_float("PRICE_CHECK_TIMEOUT", 60.0, 5.0),
@@ -219,10 +221,20 @@ def load_config() -> Config:
         outbound_proxy=_env("OUTBOUND_PROXY"),
         llm_enabled=_env_bool("LLM_ENABLED", False),
         show_erid=_env_bool("SHOW_ERID", False),
-        min_discount_pct=_env_float("MIN_DISCOUNT_PCT", 25.0, 0.0),
+        min_discount_pct=_env_float("MIN_DISCOUNT_PCT", 30.0, 0.0),
         max_discount_pct=_env_float("MAX_DISCOUNT_PCT", 70.0, 1.0),
-        min_promise_rub=_env_float("MIN_PROMISE_RUB", 50.0, 0.0),
-        deal_min_price=_env_int("DEAL_MIN_PRICE", 1000, 0),
+        min_promise_rub=_env_float(
+            "MIN_PROMISE_RUB",
+            _env_float("MIN_REWARD_RUB", 70.0, 0.0),
+            0.0,
+        ),
+        min_reward_rub=_env_float(
+            "MIN_REWARD_RUB",
+            _env_float("MIN_PROMISE_RUB", 70.0, 0.0),
+            0.0,
+        ),
+        min_reward_pct=_env_float("MIN_REWARD_PCT", 10.0, 0.0),
+        deal_min_price=_env_int("DEAL_MIN_PRICE", 300, 0),
         deal_max_price=_env_int("DEAL_MAX_PRICE", 50000, 1),
         deal_queries_per_run=_env_int("DEAL_QUERIES_PER_RUN", 3, 1),
         categories_path=_env("CATEGORIES_PATH", "config/categories.json"),

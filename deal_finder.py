@@ -79,6 +79,8 @@ class DealCandidate:
     ozon_price: float | None = None
     promise: str = ""
     promise_rub: float | None = None
+    reward_rub: float | None = None
+    reward_pct: float | None = None
     stock_amount: str = ""
     stock_count: int | None = None
     potential_discount: str = ""
@@ -87,7 +89,24 @@ class DealCandidate:
     category: str = ""
     query: str = ""
 
+    @property
+    def effective_reward_rub(self) -> float | None:
+        if self.reward_rub is not None:
+            return self.reward_rub
+        return self.promise_rub
+
+    @property
+    def effective_reward_pct(self) -> float | None:
+        if self.reward_pct is not None:
+            return self.reward_pct
+        rew = self.effective_reward_rub
+        if rew is not None and rew > 0 and self.price > 0:
+            return round(rew / self.price * 100.0, 2)
+        return None
+
     def as_post_info(self, promo_code: str = "") -> dict[str, Any]:
+        rew_rub = self.effective_reward_rub
+        rew_pct = self.effective_reward_pct
         return {
             "title": self.title,
             "brand": self.brand,
@@ -107,7 +126,9 @@ class DealCandidate:
             "affiliate_url": self.affiliate_url,
             "erid": self.erid,
             "promise": self.promise,
-            "promise_rub": self.promise_rub,
+            "promise_rub": rew_rub,
+            "reward_rub": round(rew_rub, 2) if rew_rub is not None else 0.0,
+            "reward_pct": round(rew_pct, 2) if rew_pct is not None else 0.0,
             "stock_amount": self.stock_amount,
             "stock_count": self.stock_count,
             "potential_discount": self.potential_discount,
@@ -297,8 +318,13 @@ def build_wb_compare_query(brand: str, title: str) -> str:
     return " ".join(tokens[:5])[:60] or (title or "")[:60]
 
 
-def filter_candidate(candidate: DealCandidate, config: Config) -> tuple[bool, str]:
-    """Фильтр качества и реальности скидки без лишнего расхода трафика."""
+def filter_candidate(
+    candidate: DealCandidate,
+    config: Config,
+    *,
+    require_reward: bool = True,
+) -> tuple[bool, str]:
+    """Жёсткий фильтр «Двойная выгода»: качество для подписчика + подтверждённая награда владельца."""
     if candidate.stock_count is not None and candidate.stock_count <= 0:
         return False, "нет в наличии (stockAmount == 0)"
     if candidate.price < config.deal_min_price or candidate.price > config.deal_max_price:
@@ -312,14 +338,71 @@ def filter_candidate(candidate: DealCandidate, config: Config) -> tuple[bool, st
     max_disc = getattr(config, "max_discount_pct", 70.0)
     if candidate.discount_pct > max_disc:
         return False, f"нереалистичная скидка {candidate.discount_pct:.1f}% > {max_disc:.0f}%"
-    min_promise = getattr(config, "min_promise_rub", 50.0)
-    if candidate.promise_rub is not None and candidate.promise_rub < min_promise:
-        return False, f"вознаграждение {candidate.promise_rub:.0f} ₽ < {min_promise:.0f} ₽"
+    if require_reward:
+        reward_rub = candidate.effective_reward_rub
+        reward_pct = candidate.effective_reward_pct
+        if reward_rub is None or reward_rub <= 0:
+            return False, "нулевое или неподтверждённое реферальное вознаграждение (reward_rub <= 0)"
+        min_reward_rub = getattr(config, "min_reward_rub", getattr(config, "min_promise_rub", 70.0))
+        min_reward_pct = getattr(config, "min_reward_pct", 10.0)
+        if reward_rub < min_reward_rub and (reward_pct is None or reward_pct < min_reward_pct):
+            return (
+                False,
+                f"вознаграждение {reward_rub:.0f} ₽ ({reward_pct or 0:.1f}%) < {min_reward_rub:.0f} ₽ и < {min_reward_pct:.0f}%",
+            )
     if candidate.wb_price is not None and candidate.wb_price < candidate.price:
         return False, f"на WB дешевле ({candidate.wb_price:.0f} ₽ < {candidate.price:.0f} ₽)"
     if not candidate.price_history_ok:
         return False, candidate.price_history_note or "фейковая скидка по истории цен"
     return True, "ok"
+
+
+def score_deal(candidate: DealCandidate) -> float:
+    """Баланс выгоды для владельца и подписчика (рублёвая награда + скидка + % ставка)."""
+    rew_rub = candidate.effective_reward_rub or 0.0
+    rew_pct = candidate.effective_reward_pct or 0.0
+    return round(rew_rub * 0.6 + candidate.discount_pct * 4.0 + rew_pct * 8.0, 2)
+
+
+def _deal_tier(candidate: DealCandidate) -> str:
+    rew_rub = candidate.effective_reward_rub or 0.0
+    if candidate.price <= 1500:
+        return "impulse"
+    if rew_rub >= 300:
+        return "hit"
+    return "mid"
+
+
+def mix_deal_tiers(
+    candidates: list[DealCandidate],
+    *,
+    last_price: float | None = None,
+) -> list[DealCandidate]:
+    """Сортирует по балансу reward+discount и чередует импульсные (<=1500 ₽) и дорогие хиты (300+ ₽)."""
+    if len(candidates) <= 1:
+        return list(candidates)
+
+    buckets: dict[str, list[DealCandidate]] = {"impulse": [], "hit": [], "mid": []}
+    for cand in candidates:
+        buckets[_deal_tier(cand)].append(cand)
+    for tier_list in buckets.values():
+        tier_list.sort(key=score_deal, reverse=True)
+
+    if last_price is not None and last_price <= 1500:
+        order = ("hit", "mid", "impulse")
+    else:
+        order = ("impulse", "hit", "mid")
+
+    mixed: list[DealCandidate] = []
+    while any(buckets.values()):
+        progressed = False
+        for tier in order:
+            if buckets[tier]:
+                mixed.append(buckets[tier].pop(0))
+                progressed = True
+        if not progressed:
+            break
+    return mixed
 
 
 def _evaluate_price_history(history_payload: Any, current_price: float) -> tuple[bool, str]:
@@ -391,8 +474,15 @@ async def enrich_with_affiliate(
 
     if res.promise:
         candidate.promise = res.promise
-    if res.promise_rub is not None:
-        candidate.promise_rub = res.promise_rub
+    resolved_reward_rub = res.reward_rub if getattr(res, "reward_rub", None) is not None else res.promise_rub
+    if resolved_reward_rub is not None:
+        candidate.promise_rub = resolved_reward_rub
+        candidate.reward_rub = resolved_reward_rub
+    resolved_reward_pct = getattr(res, "reward_pct", None)
+    if resolved_reward_pct is not None:
+        candidate.reward_pct = resolved_reward_pct
+    elif candidate.reward_rub is not None and candidate.reward_rub > 0 and candidate.price > 0:
+        candidate.reward_pct = round(candidate.reward_rub / candidate.price * 100.0, 2)
     if res.stock_amount:
         candidate.stock_amount = res.stock_amount
     if res.stock_count is not None:
@@ -721,9 +811,6 @@ async def find_best_deals(
 
     with _yandex_search_session(region_id=region_id, html_sink=captured_html):
         for cat_name, query in pairs:
-            if len(verified) >= limit:
-                break
-
             start_idx = len(captured_html)
             items = await search_yandex_deals(
                 query,
@@ -739,7 +826,7 @@ async def find_best_deals(
                     continue
                 if db.is_product_seen(cand.normalized_key, days=config.dedup_days):
                     continue
-                ok_basic, _ = filter_candidate(cand, config)
+                ok_basic, _ = filter_candidate(cand, config, require_reward=False)
                 if not ok_basic:
                     continue
                 seen_in_run.add(cand.normalized_key)
@@ -752,14 +839,15 @@ async def find_best_deals(
                 cand, has_link = await enrich_with_affiliate(cand, affiliate, config)
                 if not has_link:
                     continue
-                ok_aff, _ = filter_candidate(cand, config)
+                ok_aff, aff_reason = filter_candidate(cand, config, require_reward=True)
                 if not ok_aff:
+                    logger.info("Кандидат '%s' отфильтрован (до WB): %s", cand.title[:45], aff_reason)
                     continue
 
                 enriched = await enrich_with_competitors(
                     cand, config, compare_fn=compare_fn, history_fn=history_fn
                 )
-                ok_final, reason = filter_candidate(enriched, config)
+                ok_final, reason = filter_candidate(enriched, config, require_reward=True)
                 if not ok_final:
                     logger.info("Кандидат '%s' отфильтрован: %s", enriched.title[:45], reason)
                     continue
@@ -767,4 +855,7 @@ async def find_best_deals(
                 verified.append(enriched)
                 break
 
-    return verified[:limit]
+    last_post = db.get_last_published_post() if hasattr(db, "get_last_published_post") else None
+    last_price = _as_float(last_post.get("price")) if last_post else None
+    ordered = mix_deal_tiers(verified, last_price=last_price)
+    return ordered[:limit]

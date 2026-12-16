@@ -319,6 +319,7 @@ async def test_fake_discount_rejected_by_price_history() -> None:
         discount_pct=33.3,
         rating=4.8,
         reviews_count=80,
+        reward_rub=150.0,
     )
 
     async def fake_history(**kwargs):
@@ -651,3 +652,148 @@ async def test_search_yandex_deals_captures_fetch_html_and_matches_mismatched_id
     assert grill.brand == "Tuvio"
     assert grill.promo_code == ""  # UUID отфильтрован
     assert grill.as_post_info(promo_code="DEFAULT10")["promo_code"] == "DEFAULT10"
+
+
+def test_dual_benefit_filter_sberboom_vs_reward_107() -> None:
+    """Кейс SberBoom (-70%, reward_rub=0) отбрасывается; скидка >=30%, рейтинг >=4.5, reward_rub=107 проходит."""
+    cfg = make_config(
+        deal_min_price=300,
+        deal_max_price=50000,
+        min_discount_pct=30.0,
+        max_discount_pct=70.0,
+        min_rating=4.5,
+        min_reviews=50,
+        min_reward_rub=70.0,
+        min_reward_pct=10.0,
+    )
+
+    sberboom_zero = DealCandidate(
+        product_id="sber1",
+        normalized_key="ym:item:sber1",
+        title="Умная колонка Sber SberBoom 40 Вт",
+        price=5401.0,
+        old_price=18000.0,
+        discount_pct=70.0,
+        rating=4.7,
+        reviews_count=3499,
+        reward_rub=0.0,
+        promise_rub=0.0,
+    )
+    ok_zero, reason_zero = filter_candidate(sberboom_zero, cfg)
+    assert ok_zero is False
+    assert "вознаграждение" in reason_zero.lower()
+
+    sberboom_missing = DealCandidate(
+        product_id="sber2",
+        normalized_key="ym:item:sber2",
+        title="Умная колонка Sber SberBoom 40 Вт",
+        price=5401.0,
+        old_price=18000.0,
+        discount_pct=70.0,
+        rating=4.7,
+        reviews_count=3499,
+        reward_rub=None,
+        promise_rub=None,
+    )
+    assert filter_candidate(sberboom_missing, cfg)[0] is False
+
+    good_deal = DealCandidate(
+        product_id="good107",
+        normalized_key="ym:item:good107",
+        title="Наушники TWS",
+        price=1800.0,
+        old_price=2571.0,
+        discount_pct=30.0,
+        rating=4.5,
+        reviews_count=50,
+        reward_rub=107.0,
+        promise_rub=107.0,
+    )
+    assert filter_candidate(good_deal, cfg)[0] is True
+
+    impulse_pct_deal = DealCandidate(
+        product_id="imp55",
+        normalized_key="ym:item:imp55",
+        title="Кабель USB-C 100W",
+        price=500.0,
+        old_price=800.0,
+        discount_pct=37.5,
+        rating=4.8,
+        reviews_count=120,
+        reward_rub=55.0,
+        promise_rub=55.0,
+    )
+    assert filter_candidate(impulse_pct_deal, cfg)[0] is True
+
+    low_pct_low_rub = DealCandidate(
+        product_id="low55",
+        normalized_key="ym:item:low55",
+        title="Держатель для телефона",
+        price=1000.0,
+        old_price=1600.0,
+        discount_pct=37.5,
+        rating=4.8,
+        reviews_count=120,
+        reward_rub=55.0,
+        promise_rub=55.0,
+    )
+    assert filter_candidate(low_pct_low_rub, cfg)[0] is False
+
+
+def test_mix_deal_tiers_alternates_impulse_and_hits() -> None:
+    from deal_finder import mix_deal_tiers
+
+    hit1 = DealCandidate(product_id="h1", title="Хит 1", price=6000.0, discount_pct=40.0, reward_rub=400.0)
+    hit2 = DealCandidate(product_id="h2", title="Хит 2", price=8000.0, discount_pct=35.0, reward_rub=500.0)
+    imp1 = DealCandidate(product_id="i1", title="Импульс 1", price=900.0, discount_pct=45.0, reward_rub=110.0)
+    imp2 = DealCandidate(product_id="i2", title="Импульс 2", price=1200.0, discount_pct=35.0, reward_rub=130.0)
+
+    mixed_after_hit = mix_deal_tiers([hit1, hit2, imp1, imp2], last_price=6000.0)
+    assert mixed_after_hit[0].product_id in ("i1", "i2")
+    assert mixed_after_hit[1].product_id in ("h1", "h2")
+
+    mixed_after_imp = mix_deal_tiers([hit1, hit2, imp1, imp2], last_price=900.0)
+    assert mixed_after_imp[0].product_id in ("h1", "h2")
+    assert mixed_after_imp[1].product_id in ("i1", "i2")
+
+
+def test_db_stores_reward_fields_and_public_post_hides_reward(db) -> None:
+    from postcard import build_cozy_caption
+
+    post_id = db.create_post(
+        {
+            "original_url": "https://market.yandex.ru/product--test/123",
+            "normalized_key": "ym:item:123",
+            "title": "Тестовый товар",
+            "price": "1800",
+            "promise": "107 ₽",
+            "reward_rub": 107.0,
+            "reward_pct": 5.94,
+            "status": "published",
+            "published_at": "2026-12-16T10:00:00+00:00",
+        }
+    )
+    row = db.get_post(post_id)
+    assert row is not None
+    assert row["reward_rub"] == 107.0
+    assert row["reward_pct"] == 5.94
+
+    last = db.get_last_published_post()
+    assert last is not None
+    assert last["id"] == post_id
+
+    caption = build_cozy_caption(
+        {
+            "title": "Тестовый товар",
+            "price": 1800,
+            "old_price": 2600,
+            "rating": 4.7,
+            "reviews_count": 120,
+            "promise": "107 ₽",
+            "reward_rub": 107.0,
+            "reward_pct": 5.94,
+        },
+        "https://market.yandex.ru/cc/TEST123",
+    )
+    assert "107" not in caption
+    assert "5.94" not in caption
