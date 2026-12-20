@@ -87,6 +87,7 @@ class Config:
     auto_search_interval_minutes: int = 120
     direct_image_download: bool = True
     yandex_region_id: int = 213
+    ny_video_audio_file: str = ""
 
     @property
     def resolved_llm_model(self) -> str:
@@ -245,4 +246,5 @@ def load_config() -> Config:
         auto_publish=_env_bool("AUTO_PUBLISH", False),
         auto_search_interval_minutes=_env_int("AUTO_SEARCH_INTERVAL_MINUTES", 120, 5),
         direct_image_download=_env_bool("DIRECT_IMAGE_DOWNLOAD", True),
+        ny_video_audio_file=_env("NY_VIDEO_AUDIO_FILE"),
     )

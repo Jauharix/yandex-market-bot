@@ -8,6 +8,8 @@ from datetime import date, datetime, timezone
 import html
 import io
 import logging
+import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -39,6 +41,34 @@ NY_VIDEO_HEIGHT = 1920
 NY_VIDEO_FPS = 25
 NY_TRANSITION_DURATION = 0.25
 NY_CTA_DURATION = 2.8
+NY_DEFAULT_AUDIO_PATH = Path("assets/bg_music.mp3")
+NY_MIN_RATING = 4.6
+NY_MIN_REVIEWS = 30
+
+_NON_GIFT_RE = re.compile(
+    r"("
+    r"стройматериал|нивелир|лазерн\w*\s+уровен|перфоратор|шуруповерт|шуруповёрт|"
+    r"болгарк|ушм\b|сантехник|смесител|унитаз|сифон|гофр\w*\s+для|"
+    r"автозапчаст|тормозн\w*\s+колодк|моторн\w*\s+масл|антифриз|маслян\w*\s+фильтр|"
+    r"свеч\w*\s+зажигания|аккумулятор\s+автомобил|автомобильн\w*\s+аккумулятор|"
+    r"корм\s+для|наполнитель\s+для\s+(?:кош|туалет|лотк)|сухой\s+корм|влажный\s+корм|"
+    r"бытов\w*\s+хими|стиральн\w*\s+порош|гель\s+для\s+стирки|кондиционер\s+для\s+белья|"
+    r"чистящ\w*\s+средств|таблетк\w*\s+для\s+посудомоеч|отбеливател"
+    r")",
+    re.IGNORECASE,
+)
+
+_PRIORITY_GIFT_RE = re.compile(
+    r"("
+    r"наушник|tws|колонк|саундбар|повербанк|пауэрбанк|powerbank|"
+    r"алиса|яндекс\s+станци|умн\w*\s+(?:дом|ламп|розетк|часы)|"
+    r"парфюм|духи|туалетн\w*\s+вод|фен\b|стайлер|плойк|бьюти|косметик|массажер|массажёр|ирригатор|"
+    r"кофеварк|кофемолк|турк|тостер|блендер|аэрогриль|отпаривател|увлажнител|чайник\s+электрич|"
+    r"геймер|игров\w*\s+(?:мыш|клавиатур|гарнитур|коврик)|механическ\w*\s+клавиатур|беспроводн\w*\s+мыш|"
+    r"настольн\w*\s+игр|конструктор|lego|лего|подарочн\w*\s+набор|термокружк|термос|плед\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _FONT_BOLD_CANDIDATES = (
     "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
@@ -70,10 +100,11 @@ NEW_YEAR_SLOTS: tuple[NewYearSlot, ...] = (
         max_price=1000,
         title="Подарки до 1 000 ₽",
         queries=(
-            "новогодний подарок до 1000 рублей",
-            "термокружка подарок",
-            "гирлянда светодиодная",
             "подарочный набор косметики",
+            "термокружка подарок",
+            "настольная игра",
+            "подарочный набор уход",
+            "беспроводные наушники tws",
         ),
     ),
     NewYearSlot(
@@ -85,8 +116,10 @@ NEW_YEAR_SLOTS: tuple[NewYearSlot, ...] = (
         queries=(
             "беспроводные наушники tws",
             "повербанк быстрая зарядка",
-            "плед новогодний подарок",
-            "настольная лампа светодиодная",
+            "игровая мышь беспроводная",
+            "настольная игра конструктор",
+            "парфюм подарочный набор",
+            "умная розетка лампа умный дом",
         ),
     ),
     NewYearSlot(
@@ -96,13 +129,58 @@ NEW_YEAR_SLOTS: tuple[NewYearSlot, ...] = (
         max_price=5000,
         title="Подарки до 5 000 ₽",
         queries=(
-            "умная колонка",
-            "кофеварка капельная",
-            "отпариватель ручной",
-            "механическая клавиатура",
+            "яндекс станция алиса",
+            "портативная колонка беспроводная",
+            "фен стайлер для волос",
+            "кофеварка для дома",
+            "механическая клавиатура игровая",
+            "игровая гарнитура беспроводная",
+            "отпариватель ручной для одежды",
         ),
     ),
 )
+
+
+def is_gift_suitable(title: str, category: str = "") -> bool:
+    """Отсекает неподарочные категории (стройинструмент, нивелиры, автозапчасти, корма, бытовая химия)."""
+    text = f"{title or ''} {category or ''}".strip()
+    if not text:
+        return False
+    return _NON_GIFT_RE.search(text) is None
+
+
+def score_ny_gift(deal: DealCandidate) -> float:
+    """Скоринг новогодних подарков: скидка + партнёрская ставка + рейтинг + отзывы + приоритет категории."""
+    rew_rub = deal.effective_reward_rub or 0.0
+    rew_pct = deal.effective_reward_pct or 0.0
+    rating_bonus = max(0.0, (deal.rating - 4.4)) * 80.0
+    reviews_bonus = math.log1p(max(0, deal.reviews_count)) * 12.0
+    priority_bonus = 40.0 if _PRIORITY_GIFT_RE.search(f"{deal.title} {deal.category}") else 0.0
+    return round(
+        deal.discount_pct * 2.5
+        + rew_rub * 0.45
+        + rew_pct * 6.0
+        + rating_bonus
+        + reviews_bonus
+        + priority_bonus,
+        2,
+    )
+
+
+def resolve_ny_audio_file(audio_file: str | Path | None = None) -> Path | None:
+    """Ищет реальный аудиофайл (аргумент -> NY_VIDEO_AUDIO_FILE -> assets/bg_music.mp3); иначе None."""
+    candidates: list[Path] = []
+    if audio_file:
+        candidates.append(Path(str(audio_file).strip()))
+    env_audio = os.getenv("NY_VIDEO_AUDIO_FILE", "").strip()
+    if env_audio:
+        candidates.append(Path(env_audio))
+    candidates.append(NY_DEFAULT_AUDIO_PATH)
+
+    for path in candidates:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    return None
 
 
 def _resolve_tz(tz_name: str) -> ZoneInfo | timezone:
@@ -176,22 +254,59 @@ async def run_new_year_slot(
     if target_posts <= 0:
         return []
 
-    slot_config = replace(config, deal_max_price=slot.max_price)
+    slot_config = replace(
+        config,
+        deal_max_price=slot.max_price,
+        min_rating=max(config.min_rating, NY_MIN_RATING),
+        min_reviews=max(config.min_reviews, NY_MIN_REVIEWS),
+    )
     finder = deals_fn or find_best_deals
     if deals_fn is None:
         deals = await finder(
             slot_config,
             db,
-            limit=target_posts,
+            limit=target_posts * 2,
             queries=list(slot.queries),
             affiliate=affiliate,
         )
     else:
-        deals = await finder(slot_config, db, limit=target_posts, queries=list(slot.queries))
+        deals = await finder(slot_config, db, limit=target_posts * 2, queries=list(slot.queries))
 
     if not deals:
         logger.info("Новогодний слот #%s (%s): подходящие товары не найдены", slot.slot_id, slot.title)
         return []
+
+    filtered_deals: list[DealCandidate] = []
+    for deal in deals:
+        if not is_gift_suitable(deal.title, deal.category):
+            logger.info("Новогодний слот #%s: пропуск неподарочного товара '%s'", slot.slot_id, deal.title[:50])
+            continue
+        if deal.rating < slot_config.min_rating:
+            logger.info(
+                "Новогодний слот #%s: пропуск '%s' — рейтинг %.2f < %.2f",
+                slot.slot_id,
+                deal.title[:40],
+                deal.rating,
+                slot_config.min_rating,
+            )
+            continue
+        if deal.reviews_count < slot_config.min_reviews:
+            logger.info(
+                "Новогодний слот #%s: пропуск '%s' — отзывов %s < %s",
+                slot.slot_id,
+                deal.title[:40],
+                deal.reviews_count,
+                slot_config.min_reviews,
+            )
+            continue
+        filtered_deals.append(deal)
+
+    if not filtered_deals:
+        logger.info("Новогодний слот #%s (%s): после фильтра подарков кандидатов не осталось", slot.slot_id, slot.title)
+        return []
+
+    filtered_deals.sort(key=score_ny_gift, reverse=True)
+    deals = filtered_deals
 
     if build_post_fn is None or send_content_fn is None or preview_fn is None:
         import bot as bot_module
@@ -204,6 +319,8 @@ async def run_new_year_slot(
     promo = _active_promo_code(db, slot_config)
 
     for deal in deals:
+        if len(created_ids) >= target_posts:
+            break
         if db.count_published_today(config.timezone) >= config.max_posts_per_day:
             logger.info("Новогодний слот #%s: достигнут дневной лимит постов", slot.slot_id)
             break
@@ -289,6 +406,8 @@ def collect_daily_ny_items(
             has_photo = bool((row.get("photo_ref") or "").strip() or (row.get("photo_url") or "").strip())
             has_price = bool(str(row.get("price") or "").strip())
             if not (has_photo and has_price):
+                continue
+            if not is_gift_suitable(str(row.get("title") or "")):
                 continue
             seen_ids.add(pid)
             items.append(row)
@@ -674,6 +793,7 @@ def build_ffmpeg_slideshow_command(
     channel_mention: str,
     titles: list[str] | None = None,
     font_path: str = "",
+    audio_file: str | Path | None = None,
 ) -> list[str]:
     """Собирает команду ffmpeg для вертикального Shorts/Reels слайдшоу 1080x1920 (12–15 сек)."""
     if not image_paths or len(image_paths) != len(prices):
@@ -734,19 +854,11 @@ def build_ffmpeg_slideshow_command(
 
     total_dur = round(n_products * slide_dur + cta_dur - n_products * xfade_dur, 2)
     fade_out_st = max(0.0, round(total_dur - 1.2, 2))
-    audio_in = input_idx
-    cmd.extend(
-        [
-            "-f",
-            "lavfi",
-            "-t",
-            f"{total_dur:.2f}",
-            "-i",
-            "aevalsrc=0.06*(0.5*sin(2*PI*220*t)+0.35*sin(2*PI*277.18*t)"
-            "+0.3*sin(2*PI*329.63*t)+0.2*sin(2*PI*440*t))"
-            "*(0.85+0.15*sin(2*PI*0.5*t)):s=44100:c=stereo",
-        ]
-    )
+    resolved_audio = resolve_ny_audio_file(audio_file)
+    audio_in: int | None = None
+    if resolved_audio is not None:
+        audio_in = input_idx
+        cmd.extend(["-stream_loop", "-1", "-t", f"{total_dur:.2f}", "-i", str(resolved_audio)])
 
     prev_label = "v0"
     total_slides = n_products + 1
@@ -758,38 +870,56 @@ def build_ffmpeg_slideshow_command(
         )
         prev_label = out_label
 
-    filter_parts.append(f"[{audio_in}:a]afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_st:.2f}:d=1.2[aout]")
+    if audio_in is not None:
+        filter_parts.append(
+            f"[{audio_in}:a]volume=0.18,afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_st:.2f}:d=1.2[aout]"
+        )
 
-    cmd.extend(
-        [
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-r",
-            str(NY_VIDEO_FPS),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-shortest",
-            str(output_path),
-        ]
-    )
+    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
+    if audio_in is not None:
+        cmd.extend(
+            [
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-r",
+                str(NY_VIDEO_FPS),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-shortest",
+                str(output_path),
+            ]
+        )
+    else:
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-r",
+                str(NY_VIDEO_FPS),
+                "-an",
+                str(output_path),
+            ]
+        )
     return cmd
 
 
@@ -902,6 +1032,7 @@ async def run_daily_ny_video_job(
             channel_mention=config.channel_id or "@lovec_ym",
             titles=titles,
             font_path=resolve_cyrillic_font(),
+            audio_file=getattr(config, "ny_video_audio_file", ""),
         )
         if render_fn is not None:
             await render_fn(cmd)
