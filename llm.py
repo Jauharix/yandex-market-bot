@@ -69,6 +69,39 @@ class GeneratedContent:
     raw_json: dict[str, Any]
 
 
+_AI_CLICHE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bнезаменим\w*\s+помощник\w*\b",
+        r"\bидеальн\w*\s+решени\w*\b",
+        r"\bидеальн\w*\s+выбор\w*\b",
+        r"\bлучш\w*\s+выбор\w*\b",
+        r"\bподарите\s+себе\b",
+        r"\bвысочайш\w*\s+качеств\w*\b",
+        r"\bпорадует\s+вас\b",
+        r"\bуспейте\s+купить\b",
+        r"\bширок\w*\s+спектр\w*\s+задач\b",
+        r"\bстанет\s+отличн\w*\s+дополнени\w*\b",
+        r"\bотличается\s+высок\w*\s+качеств\w*\b",
+        r"\bинновационн\w*\b",
+        r"\bреволюционн\w*\b",
+        r"\bпремиальн\w*\s+качеств\w*\b",
+    )
+)
+
+
+def strip_ai_cliches(text: str) -> str:
+    """Убирает типичные AI-штампы из текста поста и нормализует пробелы/пунктуацию."""
+    cleaned = text or ""
+    for pat in _AI_CLICHE_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"([,.!?;:]){2,}", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"^\s*[,.;:—–-]+\s*", "", cleaned)
+    return cleaned.strip(" ,;:-–—")
+
+
 def strip_html_tags(text: str) -> str:
     """Возвращает видимый текст без HTML-тегов (для точной проверки длины caption)."""
     plain = re.sub(r"<[^>]+>", "", text or "")
@@ -135,17 +168,18 @@ def format_telegram_post(
     max_visible_chars: int = 900,
 ) -> str:
     """Собирает HTML-пост для Telegram и гарантирует длину <= max_visible_chars."""
-    problem = str(post_data.get("problem") or "").strip()
+    problem = strip_ai_cliches(str(post_data.get("problem") or "").strip())
     raw_pros = post_data.get("pros") or []
     if not isinstance(raw_pros, list):
         raw_pros = [str(raw_pros)]
-    pros = [str(item).strip() for item in raw_pros if str(item).strip()][:3]
+    pros = [strip_ai_cliches(str(item).strip()) for item in raw_pros]
+    pros = [item for item in pros if item][:3]
     while len(pros) < 3:
         pros.append("Адекватная цена за свои характеристики")
 
-    con = str(post_data.get("con") or "").strip() or "Чудес за эти деньги ждать не стоит, базовые материалы."
-    who_for = str(post_data.get("who_for") or "").strip() or "Подойдёт тем, кто ищет практичный вариант без переплаты."
-    cta = str(post_data.get("cta") or "").strip() or "Посмотреть актуальную цену"
+    con = strip_ai_cliches(str(post_data.get("con") or "").strip()) or "Чудес за эти деньги ждать не стоит, базовые материалы."
+    who_for = strip_ai_cliches(str(post_data.get("who_for") or "").strip()) or "Подойдёт тем, кто ищет практичный вариант без переплаты."
+    cta = strip_ai_cliches(str(post_data.get("cta") or "").strip()) or "Посмотреть актуальную цену"
 
     ad_label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
     safe_url = html.escape(affiliate_url.strip(), quote=True)

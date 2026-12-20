@@ -9,6 +9,7 @@ import html
 import io
 import logging
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from typing import Any, Awaitable, Callable
@@ -337,6 +338,72 @@ def extract_clean_product_image(img: Image.Image) -> Image.Image:
     return rgb
 
 
+_DANGLING_WORDS = frozenset(
+    {
+        "и", "в", "с", "к", "о", "у", "а", "но", "по", "на", "от", "до",
+        "из", "за", "со", "во", "для", "при", "без", "под", "над", "про",
+        "или", "как", "что", "чтобы", "среди", "между",
+    }
+)
+
+
+def find_unsupported_glyphs(
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    text: str,
+) -> list[str]:
+    """Возвращает уникальные непробельные символы, отсутствующие в шрифте (совпадающие с .notdef)."""
+    try:
+        missing_mask = bytes(font.getmask("\uffff"))
+    except Exception:
+        return []
+    unsupported: list[str] = []
+    seen: set[str] = set()
+    for ch in text or "":
+        if ch.isspace() or ch in seen:
+            continue
+        seen.add(ch)
+        try:
+            glyph_mask = bytes(font.getmask(ch))
+        except Exception:
+            unsupported.append(ch)
+            continue
+        if not glyph_mask or glyph_mask == missing_mask:
+            unsupported.append(ch)
+    return unsupported
+
+
+def clean_short_video_title(title: str, max_chars: int = 58) -> str:
+    """Сокращает длинное название с маркетплейса до чистого вида (бренд + суть товара) по границам слов."""
+    clean = re.sub(r"\s+", " ", (title or "").strip())
+    if not clean:
+        return ""
+    if len(clean) <= max_chars:
+        return clean.rstrip(" ,;:-–—(/")
+
+    # Если есть перечисление характеристик через запятую — берём основную часть до первой/второй запятой
+    parts = [p.strip() for p in clean.split(",") if p.strip()]
+    if len(parts) > 1:
+        head = parts[0]
+        if len(head) >= 16 and len(head) <= max_chars:
+            if len(parts) >= 2 and len(f"{head}, {parts[1]}") <= max_chars:
+                return f"{head}, {parts[1]}".rstrip(" ,;:-–—(/")
+            return head.rstrip(" ,;:-–—(/")
+        clean = parts[0]
+
+    words = clean.split()
+    kept: list[str] = []
+    for word in words:
+        candidate = " ".join((*kept, word))
+        if len(candidate) <= max_chars or not kept:
+            kept.append(word)
+        else:
+            break
+    while kept and kept[-1].rstrip(" ,;:-–—(/").lower() in _DANGLING_WORDS:
+        kept.pop()
+    result = " ".join(kept).rstrip(" ,;:-–—(/")
+    return result or words[0]
+
+
 def _wrap_text_lines(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -347,30 +414,43 @@ def _wrap_text_lines(
     words = [w for w in (text or "").strip().split() if w]
     if not words:
         return []
+
+    def _fits(s: str) -> bool:
+        bbox = draw.textbbox((0, 0), s, font=font)
+        return (bbox[2] - bbox[0]) <= max_width
+
     lines: list[str] = []
-    current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip() if current else word
-        bbox = draw.textbbox((0, 0), candidate, font=font)
-        if (bbox[2] - bbox[0]) <= max_width or not current:
-            current = candidate
-        else:
-            lines.append(current)
-            current = word
-            if len(lines) == max_lines - 1:
+    idx = 0
+    while idx < len(words) and len(lines) < max_lines:
+        is_last = len(lines) == max_lines - 1
+        current_words: list[str] = []
+        while idx < len(words):
+            cand_words = [*current_words, words[idx]]
+            if _fits(" ".join(cand_words)) or not current_words:
+                current_words = cand_words
+                idx += 1
+            else:
                 break
-    if current and len(lines) < max_lines:
-        # Добавляем остаток слов, если не влезли, с многоточием
-        used_words = sum(len(line.split()) for line in lines) + len(current.split())
-        if used_words < len(words):
-            while len(current) > 3:
-                test = f"{current}…"
-                bbox = draw.textbbox((0, 0), test, font=font)
-                if (bbox[2] - bbox[0]) <= max_width:
-                    current = test
+        if is_last and idx < len(words):
+            # Убираем целые слова, висячие предлоги и пунктуацию перед многоточием
+            while current_words:
+                while len(current_words) > 1 and (
+                    current_words[-1].rstrip(" ,;:-–—(/").lower() in _DANGLING_WORDS
+                ):
+                    current_words.pop()
+                trimmed = " ".join(current_words).rstrip(" ,;:-–—(/")
+                if not trimmed:
+                    current_words.pop()
+                    continue
+                candidate = f"{trimmed}…"
+                if _fits(candidate) or len(current_words) == 1:
+                    lines.append(candidate)
                     break
-                current = current[:-1].rstrip()
-        lines.append(current)
+                current_words.pop()
+        else:
+            line = " ".join(current_words).rstrip(" ,;:-–—(/") if is_last else " ".join(current_words)
+            if line:
+                lines.append(line)
     return lines[:max_lines]
 
 
@@ -380,8 +460,10 @@ def _render_slide_assets(
     title_text: str,
     work_dir: Path,
     idx: int,
+    *,
+    total_items: int = 1,
 ) -> tuple[Path, Path, Path]:
-    """Готовит 3 слоя для слайда 1080x1920: размытый фон, чистое фото карточки (для зума) и RGBA-оверлей."""
+    """Готовит 3 слоя для слайда 1080x1920: размытый фон, cover-кроп карточки (для зума) и RGBA-оверлей."""
     with Image.open(src_image_path) as raw_img:
         clean_img = extract_clean_product_image(raw_img)
 
@@ -392,25 +474,29 @@ def _render_slide_assets(
     bg_path = work_dir / f"slide_bg_{idx}.png"
     bg.save(bg_path, format="PNG")
 
-    # 2. Чистое фото товара 860x860 на светлой подложке для плавного Ken Burns зума
-    card_size = 860
-    card_raw = Image.new("RGB", (card_size, card_size), (255, 255, 255))
-    fitted = ImageOps.contain(clean_img, (card_size - 40, card_size - 40), method=Image.Resampling.LANCZOS)
-    card_raw.paste(fitted, ((card_size - fitted.width) // 2, (card_size - fitted.height) // 2))
+    # 2. Карточка товара 760x960 с cover-кропом (без белых полей по бокам) для плавного Ken Burns зума
+    card_w = 760
+    card_h = 960
+    card_raw = ImageOps.fit(
+        clean_img,
+        (card_w, card_h),
+        method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.5),
+    )
     card_raw_path = work_dir / f"slide_card_{idx}.png"
     card_raw.save(card_raw_path, format="PNG")
 
     # 3. Оверлей 1080x1920 RGBA: скруглённая рамка-тень вокруг карточки + верхний бейдж + нижняя плашка Маркета
     overlay = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
-    card_x = (NY_VIDEO_WIDTH - card_size) // 2
-    card_y = 290
-    radius = 40
+    card_x = (NY_VIDEO_WIDTH - card_w) // 2
+    card_y = 260
+    radius = 36
 
     # Мягкая тень вокруг области карточки
     shadow = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
     shadow_draw = ImageDraw.Draw(shadow)
     shadow_draw.rounded_rectangle(
-        (card_x - 4, card_y + 12, card_x + card_size + 4, card_y + card_size + 18),
+        (card_x - 4, card_y + 12, card_x + card_w + 4, card_y + card_h + 18),
         radius=radius + 4,
         fill=(0, 0, 0, 140),
     )
@@ -418,7 +504,7 @@ def _render_slide_assets(
     # Вырезаем внутренность карточки, чтобы тень не затемняла фото
     hole_mask = Image.new("L", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), 255)
     ImageDraw.Draw(hole_mask).rounded_rectangle(
-        (card_x, card_y, card_x + card_size, card_y + card_size),
+        (card_x, card_y, card_x + card_w, card_y + card_h),
         radius=radius,
         fill=0,
     )
@@ -429,8 +515,8 @@ def _render_slide_assets(
     corner_bg = bg.convert("RGBA")
     corner_mask = Image.new("L", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), 0)
     cd = ImageDraw.Draw(corner_mask)
-    cd.rectangle((card_x, card_y, card_x + card_size, card_y + card_size), fill=255)
-    cd.rounded_rectangle((card_x, card_y, card_x + card_size, card_y + card_size), radius=radius, fill=0)
+    cd.rectangle((card_x, card_y, card_x + card_w, card_y + card_h), fill=255)
+    cd.rounded_rectangle((card_x, card_y, card_x + card_w, card_y + card_h), radius=radius, fill=0)
     corner_patch = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
     corner_patch.paste(corner_bg, (0, 0), corner_mask)
     overlay = Image.alpha_composite(overlay, corner_patch)
@@ -438,25 +524,25 @@ def _render_slide_assets(
     draw = ImageDraw.Draw(overlay)
     # Тонкая светлая обводка карточки
     draw.rounded_rectangle(
-        (card_x, card_y, card_x + card_size, card_y + card_size),
+        (card_x, card_y, card_x + card_w, card_y + card_h),
         radius=radius,
         outline=(255, 255, 255, 90),
         width=3,
     )
 
-    # Верхний компактный бейдж
-    badge_font = _load_pil_font(38, bold=True)
-    badge_text = NY_VIDEO_HEADER
+    # Верхний компактный бейдж с индикатором слайда (1 / N)
+    badge_font = _load_pil_font(34, bold=True)
+    badge_text = f"{NY_VIDEO_HEADER} · {idx + 1} / {max(1, total_items)}"
     bb = draw.textbbox((0, 0), badge_text, font=badge_font)
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    bx0 = (NY_VIDEO_WIDTH - (tw + 88)) // 2
+    bx0 = (NY_VIDEO_WIDTH - (tw + 84)) // 2
     by0 = 128
-    bx1 = bx0 + tw + 88
-    by1 = by0 + th + 42
+    bx1 = bx0 + tw + 84
+    by1 = by0 + th + 40
     draw.rounded_rectangle((bx0, by0, bx1, by1), radius=34, fill=(18, 22, 34, 215), outline=(255, 204, 0, 190), width=3)
-    # Небольшой золотой новогодний акцент (звёздочка-кружок)
-    draw.ellipse((bx0 + 26, (by0 + by1) // 2 - 8, bx0 + 42, (by0 + by1) // 2 + 8), fill=(255, 204, 0, 255))
-    draw.text((bx0 + 58, by0 + 18), badge_text, font=badge_font, fill=(255, 255, 255, 255))
+    # Небольшой золотой новогодний акцент
+    draw.ellipse((bx0 + 24, (by0 + by1) // 2 - 8, bx0 + 40, (by0 + by1) // 2 + 8), fill=(255, 204, 0, 255))
+    draw.text((bx0 + 56, by0 + 17), badge_text, font=badge_font, fill=(255, 255, 255, 255))
 
     # Нижняя скруглённая плашка в стиле Яндекс Маркета (отступ снизу ~260px -> низ плашки на y=1660)
     pill_margin_x = 80
@@ -465,7 +551,8 @@ def _render_slide_assets(
     pill_bottom = NY_VIDEO_HEIGHT - 260
     price_font = _load_pil_font(66, bold=True)
     title_font = _load_pil_font(36, bold=True)
-    title_lines = _wrap_text_lines(draw, title_text, title_font, (pill_x1 - pill_x0) - 64, max_lines=2)
+    short_video_title = clean_short_video_title(title_text)
+    title_lines = _wrap_text_lines(draw, short_video_title, title_font, (pill_x1 - pill_x0) - 64, max_lines=2)
 
     line_h = 46
     pill_h = 112 + (len(title_lines) * line_h + 10 if title_lines else 0)
@@ -542,7 +629,7 @@ def _render_final_cta_slide(
     mention = (channel_mention or "@lovec_ym").strip()
     if not mention.startswith("@") and not mention.startswith("-"):
         mention = f"@{mention}"
-    cta_label = f"➜  {mention}"
+    cta_label = mention
 
     btn_x0, btn_y0, btn_x1, btn_y1 = 148, card_y0 + 440, NY_VIDEO_WIDTH - 148, card_y0 + 610
     draw.rounded_rectangle((btn_x0, btn_y0, btn_x1, btn_y1), radius=40, fill=(255, 204, 0, 255))
@@ -607,7 +694,14 @@ def build_ffmpeg_slideshow_command(
     first_bg_path: Path | None = None
 
     for idx, (img_path, price, title) in enumerate(zip(image_paths, prices, resolved_titles)):
-        bg_path, card_path, overlay_path = _render_slide_assets(img_path, price, title, work_dir, idx)
+        bg_path, card_path, overlay_path = _render_slide_assets(
+            img_path,
+            price,
+            title,
+            work_dir,
+            idx,
+            total_items=n_products,
+        )
         if first_bg_path is None:
             first_bg_path = bg_path
 
@@ -620,13 +714,13 @@ def build_ffmpeg_slideshow_command(
         cmd.extend(["-i", str(card_path)])
         cmd.extend(["-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(overlay_path)])
 
-        # Плавный Ken Burns зум ~4% на карточке товара + наложение оверлея
+        # Плавный Ken Burns зум ~4% на cover-кроп карточке товара 760x960 + наложение оверлея
         filter_parts.append(
-            f"[{card_in}:v]scale=1720:1720,"
+            f"[{card_in}:v]scale=1520:1920,"
             f"zoompan=z='1+0.04*on/{slide_frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={slide_frames}:s=860x860:fps={NY_VIDEO_FPS}[cz{idx}]"
+            f"d={slide_frames}:s=760x960:fps={NY_VIDEO_FPS}[cz{idx}]"
         )
-        filter_parts.append(f"[{bg_in}:v][cz{idx}]overlay=(W-w)/2:290:shortest=1[cb{idx}]")
+        filter_parts.append(f"[{bg_in}:v][cz{idx}]overlay=(W-w)/2:260:shortest=1[cb{idx}]")
         filter_parts.append(
             f"[cb{idx}][{ov_in}:v]overlay=0:0:shortest=1,fps={NY_VIDEO_FPS},setsar=1,format=yuv420p[v{idx}]"
         )
@@ -634,8 +728,25 @@ def build_ffmpeg_slideshow_command(
     assert first_bg_path is not None
     cta_path = _render_final_cta_slide(first_bg_path, channel_mention or "@lovec_ym", work_dir)
     cta_in = input_idx
+    input_idx += 1
     cmd.extend(["-loop", "1", "-t", f"{cta_dur:.2f}", "-i", str(cta_path)])
     filter_parts.append(f"[{cta_in}:v]fps={NY_VIDEO_FPS},setsar=1,format=yuv420p[v{n_products}]")
+
+    total_dur = round(n_products * slide_dur + cta_dur - n_products * xfade_dur, 2)
+    fade_out_st = max(0.0, round(total_dur - 1.2, 2))
+    audio_in = input_idx
+    cmd.extend(
+        [
+            "-f",
+            "lavfi",
+            "-t",
+            f"{total_dur:.2f}",
+            "-i",
+            "aevalsrc=0.06*(0.5*sin(2*PI*220*t)+0.35*sin(2*PI*277.18*t)"
+            "+0.3*sin(2*PI*329.63*t)+0.2*sin(2*PI*440*t))"
+            "*(0.85+0.15*sin(2*PI*0.5*t)):s=44100:c=stereo",
+        ]
+    )
 
     prev_label = "v0"
     total_slides = n_products + 1
@@ -647,12 +758,16 @@ def build_ffmpeg_slideshow_command(
         )
         prev_label = out_label
 
+    filter_parts.append(f"[{audio_in}:a]afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_st:.2f}:d=1.2[aout]")
+
     cmd.extend(
         [
             "-filter_complex",
             ";".join(filter_parts),
             "-map",
             "[vout]",
+            "-map",
+            "[aout]",
             "-c:v",
             "libx264",
             "-preset",
@@ -663,6 +778,15 @@ def build_ffmpeg_slideshow_command(
             "+faststart",
             "-r",
             str(NY_VIDEO_FPS),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-shortest",
             str(output_path),
         ]
     )

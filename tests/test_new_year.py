@@ -11,17 +11,22 @@ from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
 import bot as bot_module
 from deal_finder import DealCandidate
+from llm import format_telegram_post, strip_ai_cliches
 from new_year import (
     NEW_YEAR_SLOTS,
     NY_VIDEO_HEADER,
+    _load_pil_font,
+    _wrap_text_lines,
     build_ffmpeg_slideshow_command,
+    clean_short_video_title,
     collect_daily_ny_items,
     extract_clean_product_image,
+    find_unsupported_glyphs,
     is_new_year_period,
     is_valid_cc_link,
     run_daily_ny_video_job,
@@ -223,11 +228,75 @@ def test_extract_clean_product_image_crops_carousel_card() -> None:
     assert cropped.getpixel((cropped.width - 5, 100)) == (30, 120, 220)
 
 
+def test_font_glyphs_and_title_truncation() -> None:
+    font = _load_pil_font(40, bold=True)
+    rendered_samples = (
+        f"{NY_VIDEO_HEADER} · 1 / 3",
+        "Все скидки и ссылки",
+        "в Telegram",
+        "@lovec_ym",
+        "990 ₽",
+        "1 490 ₽",
+        "Термокружка подарочная…",
+    )
+    for sample in rendered_samples:
+        assert find_unsupported_glyphs(font, sample) == [], f"Битый глиф в {sample!r}"
+
+    long_title = "Лазерный нивелир HORDER LSK-4D, 16 линий, автоматический, зелёный луч"
+    short = clean_short_video_title(long_title)
+    assert "HORDER" in short
+    assert not short.endswith(",")
+
+    dummy = ImageDraw.Draw(Image.new("RGB", (800, 200), (255, 255, 255)))
+    lines = _wrap_text_lines(
+        dummy,
+        "Лазерный нивелир HORDER LSK-4D для дома и ремонта с автовыравниванием и чехлом",
+        font,
+        max_width=520,
+        max_lines=2,
+    )
+    assert 1 <= len(lines) <= 2
+    last_line = lines[-1]
+    assert ", …" not in last_line and ",…" not in last_line
+    for bad_tail in (" и…", " в…", " с…", " для…", " к…"):
+        assert not last_line.lower().endswith(bad_tail)
+
+
+def test_strip_ai_cliches_filter() -> None:
+    raw = "Незаменимый помощник и идеальное решение для кухни — инновационный отпариватель!"
+    cleaned = strip_ai_cliches(raw)
+    low = cleaned.lower()
+    assert "незаменимый помощник" not in low
+    assert "идеальное решение" not in low
+    assert "инновационный" not in low
+    assert "отпариватель" in low
+
+    post = format_telegram_post(
+        {
+            "problem": "Это идеальное решение для дома.",
+            "pros": ["Успейте купить сегодня", "Лёгкий корпус"],
+            "con": "Подарите себе короткий провод.",
+            "who_for": "Лучший выбор для поездок.",
+            "cta": "Посмотреть цену",
+        },
+        "https://market.yandex.ru/cc/TEST",
+        "ERID1",
+        "Реклама. erid: {erid}",
+        "Реклама.",
+    )
+    low_post = post.lower()
+    assert "идеальное решение" not in low_post
+    assert "успейте купить" not in low_post
+    assert "подарите себе" not in low_post
+    assert "лучший выбор" not in low_post
+
+
 def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
     imgs: list[Path] = []
+    # Не-квадратные цветные фото: проверяем, что cover-кроп 760x960 не оставляет белых полей
     for idx, color in enumerate(((210, 60, 60), (60, 160, 90), (60, 110, 210))):
         p = tmp_path / f"img_{idx}.png"
-        Image.new("RGB", (600, 600), color=color).save(p)
+        Image.new("RGB", (800, 500), color=color).save(p)
         imgs.append(p)
 
     out_mp4 = tmp_path / "out.mp4"
@@ -240,18 +309,27 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
         titles=[
             "Термокружка подарочная из нержавеющей стали",
             "Беспроводные наушники TWS с шумоподавлением",
-            "Умная колонка с голосовым помощником",
+            "Лазерный нивелир HORDER LSK-4D, 16 линий, автоматический, зелёный луч",
         ],
     )
     joined = " ".join(cmd)
     assert cmd[0] == "ffmpeg"
     assert "zoompan=" in joined
+    assert "s=760x960" in joined
     assert "xfade=transition=slideleft:duration=0.25" in joined
+    assert "aevalsrc=" in joined
+    assert "afade=t=in" in joined and "afade=t=out" in joined
     assert (tmp_path / "slide_bg_0.png").is_file()
     assert (tmp_path / "slide_card_0.png").is_file()
     assert (tmp_path / "slide_overlay_0.png").is_file()
     assert (tmp_path / "slide_final_cta.png").is_file()
     assert Image.open(tmp_path / "slide_bg_0.png").size == (1080, 1920)
+    card_0 = Image.open(tmp_path / "slide_card_0.png").convert("RGB")
+    assert card_0.size == (760, 960)
+    # Без белых полос по бокам/сверху: края заполнены цветом фото (210, 60, 60)
+    assert card_0.getpixel((5, 480)) == (210, 60, 60)
+    assert card_0.getpixel((754, 480)) == (210, 60, 60)
+    assert card_0.getpixel((380, 5)) == (210, 60, 60)
     assert Image.open(tmp_path / "slide_final_cta.png").size == (1080, 1920)
 
     if shutil.which("ffmpeg") is None:
@@ -270,8 +348,10 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
         )
         info = json.loads(probe.stdout)
         vstream = next(s for s in info["streams"] if s["codec_type"] == "video")
+        astream = next(s for s in info["streams"] if s["codec_type"] == "audio")
         assert int(vstream["width"]) == 1080
         assert int(vstream["height"]) == 1920
+        assert astream["codec_name"] == "aac"
         duration = float(info["format"]["duration"])
         assert 12.0 <= duration <= 15.0
 

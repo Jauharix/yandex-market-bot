@@ -10,7 +10,7 @@ import html
 import re
 from typing import Any
 
-from llm import GeneratedContent, build_ad_label, strip_html_tags
+from llm import GeneratedContent, build_ad_label, strip_ai_cliches, strip_html_tags
 
 
 def _money(value: Any) -> str:
@@ -23,7 +23,7 @@ def _money(value: Any) -> str:
 
 
 def short_title(title: str, limit: int = 64) -> str:
-    clean = re.sub(r"\s+", " ", (title or "").strip())
+    clean = strip_ai_cliches(re.sub(r"\s+", " ", (title or "").strip()))
     if not clean:
         return "Находка на Яндекс Маркете"
     if len(clean) <= limit:
