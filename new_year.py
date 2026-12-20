@@ -6,15 +6,16 @@ import asyncio
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 import html
+import io
 import logging
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 from typing import Any, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from aiogram.types import FSInputFile
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from alerts import notify_admin
 from card_renderer import download_product_images
@@ -31,13 +32,22 @@ NY_END_DATE = date(2026, 12, 30)
 NY_USER_NOTE_PREFIX = "ny_2026:"
 NY_VIDEO_HOUR = 20
 NY_VIDEO_MINUTE = 0
-NY_VIDEO_HEADER = "Топ подарков с Яндекс Маркета"
+NY_VIDEO_HEADER = "Топ подарков · Яндекс Маркет"
+NY_VIDEO_WIDTH = 1080
+NY_VIDEO_HEIGHT = 1920
+NY_VIDEO_FPS = 25
+NY_TRANSITION_DURATION = 0.25
+NY_CTA_DURATION = 2.8
 
-_CYRILLIC_FONT_CANDIDATES = (
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+_FONT_BOLD_CANDIDATES = (
     "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+_FONT_REGULAR_CANDIDATES = (
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
+    "/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
 
 
@@ -302,16 +312,270 @@ def format_price_label(raw_price: Any) -> str:
     return f"{value:,}".replace(",", " ") + " ₽"
 
 
+def _load_pil_font(size: int, *, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = _FONT_BOLD_CANDIDATES if bold else _FONT_REGULAR_CANDIDATES
+    for path in (*candidates, *_FONT_REGULAR_CANDIDATES):
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def extract_clean_product_image(img: Image.Image) -> Image.Image:
+    """Вырезает чистое левое фото товара, если передана рендер-карточка карусели (840px из card_renderer)."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w == 840 and h > 850:
+        # Проверяем вертикальный зазор карусели (pad=16, left_w=582 -> x=598..610)
+        gap_samples = [rgb.getpixel((603, y)) for y in range(120, min(700, h), 40)]
+        is_carousel = all(r >= 245 and g >= 245 and b >= 245 for (r, g, b) in gap_samples)
+        if is_carousel:
+            return rgb.crop((16, 16, 16 + 582, 16 + 780))
+        return rgb.crop((16, 16, 840 - 16, min(h, 16 + 820)))
+    return rgb
+
+
+def _wrap_text_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 2,
+) -> list[str]:
+    words = [w for w in (text or "").strip().split() if w]
+    if not words:
+        return []
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip() if current else word
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width or not current:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+            if len(lines) == max_lines - 1:
+                break
+    if current and len(lines) < max_lines:
+        # Добавляем остаток слов, если не влезли, с многоточием
+        used_words = sum(len(line.split()) for line in lines) + len(current.split())
+        if used_words < len(words):
+            while len(current) > 3:
+                test = f"{current}…"
+                bbox = draw.textbbox((0, 0), test, font=font)
+                if (bbox[2] - bbox[0]) <= max_width:
+                    current = test
+                    break
+                current = current[:-1].rstrip()
+        lines.append(current)
+    return lines[:max_lines]
+
+
+def _render_slide_assets(
+    src_image_path: Path,
+    price_text: str,
+    title_text: str,
+    work_dir: Path,
+    idx: int,
+) -> tuple[Path, Path, Path]:
+    """Готовит 3 слоя для слайда 1080x1920: размытый фон, чистое фото карточки (для зума) и RGBA-оверлей."""
+    with Image.open(src_image_path) as raw_img:
+        clean_img = extract_clean_product_image(raw_img)
+
+    # 1. Размытый и слегка затемнённый фон 1080x1920 без чёрных полос
+    bg = ImageOps.fit(clean_img, (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), method=Image.Resampling.LANCZOS)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=38))
+    bg = ImageEnhance.Brightness(bg).enhance(0.42)
+    bg_path = work_dir / f"slide_bg_{idx}.png"
+    bg.save(bg_path, format="PNG")
+
+    # 2. Чистое фото товара 860x860 на светлой подложке для плавного Ken Burns зума
+    card_size = 860
+    card_raw = Image.new("RGB", (card_size, card_size), (255, 255, 255))
+    fitted = ImageOps.contain(clean_img, (card_size - 40, card_size - 40), method=Image.Resampling.LANCZOS)
+    card_raw.paste(fitted, ((card_size - fitted.width) // 2, (card_size - fitted.height) // 2))
+    card_raw_path = work_dir / f"slide_card_{idx}.png"
+    card_raw.save(card_raw_path, format="PNG")
+
+    # 3. Оверлей 1080x1920 RGBA: скруглённая рамка-тень вокруг карточки + верхний бейдж + нижняя плашка Маркета
+    overlay = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
+    card_x = (NY_VIDEO_WIDTH - card_size) // 2
+    card_y = 290
+    radius = 40
+
+    # Мягкая тень вокруг области карточки
+    shadow = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow)
+    shadow_draw.rounded_rectangle(
+        (card_x - 4, card_y + 12, card_x + card_size + 4, card_y + card_size + 18),
+        radius=radius + 4,
+        fill=(0, 0, 0, 140),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=22))
+    # Вырезаем внутренность карточки, чтобы тень не затемняла фото
+    hole_mask = Image.new("L", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), 255)
+    ImageDraw.Draw(hole_mask).rounded_rectangle(
+        (card_x, card_y, card_x + card_size, card_y + card_size),
+        radius=radius,
+        fill=0,
+    )
+    shadow.putalpha(Image.composite(shadow.getchannel("A"), Image.new("L", shadow.size, 0), hole_mask))
+    overlay = Image.alpha_composite(overlay, shadow)
+
+    # Маска-рамка поверх углов карточки (чтобы при Ken Burns зуме углы оставались скруглёнными)
+    corner_bg = bg.convert("RGBA")
+    corner_mask = Image.new("L", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), 0)
+    cd = ImageDraw.Draw(corner_mask)
+    cd.rectangle((card_x, card_y, card_x + card_size, card_y + card_size), fill=255)
+    cd.rounded_rectangle((card_x, card_y, card_x + card_size, card_y + card_size), radius=radius, fill=0)
+    corner_patch = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (0, 0, 0, 0))
+    corner_patch.paste(corner_bg, (0, 0), corner_mask)
+    overlay = Image.alpha_composite(overlay, corner_patch)
+
+    draw = ImageDraw.Draw(overlay)
+    # Тонкая светлая обводка карточки
+    draw.rounded_rectangle(
+        (card_x, card_y, card_x + card_size, card_y + card_size),
+        radius=radius,
+        outline=(255, 255, 255, 90),
+        width=3,
+    )
+
+    # Верхний компактный бейдж
+    badge_font = _load_pil_font(38, bold=True)
+    badge_text = NY_VIDEO_HEADER
+    bb = draw.textbbox((0, 0), badge_text, font=badge_font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    bx0 = (NY_VIDEO_WIDTH - (tw + 88)) // 2
+    by0 = 128
+    bx1 = bx0 + tw + 88
+    by1 = by0 + th + 42
+    draw.rounded_rectangle((bx0, by0, bx1, by1), radius=34, fill=(18, 22, 34, 215), outline=(255, 204, 0, 190), width=3)
+    # Небольшой золотой новогодний акцент (звёздочка-кружок)
+    draw.ellipse((bx0 + 26, (by0 + by1) // 2 - 8, bx0 + 42, (by0 + by1) // 2 + 8), fill=(255, 204, 0, 255))
+    draw.text((bx0 + 58, by0 + 18), badge_text, font=badge_font, fill=(255, 255, 255, 255))
+
+    # Нижняя скруглённая плашка в стиле Яндекс Маркета (отступ снизу ~260px -> низ плашки на y=1660)
+    pill_margin_x = 80
+    pill_x0 = pill_margin_x
+    pill_x1 = NY_VIDEO_WIDTH - pill_margin_x
+    pill_bottom = NY_VIDEO_HEIGHT - 260
+    price_font = _load_pil_font(66, bold=True)
+    title_font = _load_pil_font(36, bold=True)
+    title_lines = _wrap_text_lines(draw, title_text, title_font, (pill_x1 - pill_x0) - 64, max_lines=2)
+
+    line_h = 46
+    pill_h = 112 + (len(title_lines) * line_h + 10 if title_lines else 0)
+    pill_y0 = pill_bottom - pill_h
+    draw.rounded_rectangle(
+        (pill_x0, pill_y0, pill_x1, pill_bottom),
+        radius=36,
+        fill=(255, 204, 0, 248),
+        outline=(255, 232, 120, 255),
+        width=3,
+    )
+
+    formatted_price = format_price_label(price_text)
+    pb = draw.textbbox((0, 0), formatted_price, font=price_font)
+    pw = pb[2] - pb[0]
+    draw.text(((NY_VIDEO_WIDTH - pw) // 2, pill_y0 + 22), formatted_price, font=price_font, fill=(22, 22, 24, 255))
+
+    for li, line in enumerate(title_lines):
+        lb = draw.textbbox((0, 0), line, font=title_font)
+        lw = lb[2] - lb[0]
+        draw.text(
+            ((NY_VIDEO_WIDTH - lw) // 2, pill_y0 + 104 + li * line_h),
+            line,
+            font=title_font,
+            fill=(34, 34, 38, 255),
+        )
+
+    overlay_path = work_dir / f"slide_overlay_{idx}.png"
+    overlay.save(overlay_path, format="PNG")
+    return bg_path, card_raw_path, overlay_path
+
+
+def _render_final_cta_slide(
+    first_bg_path: Path,
+    channel_mention: str,
+    work_dir: Path,
+) -> Path:
+    """Рендерит оформленный финальный слайд 1080x1920 с @lovec_ym и призывом."""
+    with Image.open(first_bg_path) as base_bg:
+        canvas = base_bg.convert("RGBA")
+
+    # Мягкий градиентный тинт поверх размытого фона
+    tint = Image.new("RGBA", (NY_VIDEO_WIDTH, NY_VIDEO_HEIGHT), (16, 20, 36, 155))
+    canvas = Image.alpha_composite(canvas, tint)
+    draw = ImageDraw.Draw(canvas)
+
+    # Центральная оформленная карточка
+    card_x0, card_y0, card_x1, card_y1 = 84, 520, NY_VIDEO_WIDTH - 84, 1380
+    draw.rounded_rectangle(
+        (card_x0, card_y0, card_x1, card_y1),
+        radius=48,
+        fill=(22, 28, 46, 232),
+        outline=(255, 204, 0, 210),
+        width=4,
+    )
+
+    top_font = _load_pil_font(38, bold=True)
+    head_font = _load_pil_font(58, bold=True)
+    chan_font = _load_pil_font(66, bold=True)
+
+    top_txt = NY_VIDEO_HEADER
+    tb = draw.textbbox((0, 0), top_txt, font=top_font)
+    draw.text(((NY_VIDEO_WIDTH - (tb[2] - tb[0])) // 2, card_y0 + 76), top_txt, font=top_font, fill=(255, 204, 0, 255))
+
+    for idx, line in enumerate(("Все скидки и ссылки", "в Telegram")):
+        hb = draw.textbbox((0, 0), line, font=head_font)
+        draw.text(
+            ((NY_VIDEO_WIDTH - (hb[2] - hb[0])) // 2, card_y0 + 190 + idx * 78),
+            line,
+            font=head_font,
+            fill=(255, 255, 255, 255),
+        )
+
+    mention = (channel_mention or "@lovec_ym").strip()
+    if not mention.startswith("@") and not mention.startswith("-"):
+        mention = f"@{mention}"
+    cta_label = f"➜  {mention}"
+
+    btn_x0, btn_y0, btn_x1, btn_y1 = 148, card_y0 + 440, NY_VIDEO_WIDTH - 148, card_y0 + 610
+    draw.rounded_rectangle((btn_x0, btn_y0, btn_x1, btn_y1), radius=40, fill=(255, 204, 0, 255))
+    cb = draw.textbbox((0, 0), cta_label, font=chan_font)
+    cw, ch = cb[2] - cb[0], cb[3] - cb[1]
+    draw.text(
+        ((NY_VIDEO_WIDTH - cw) // 2, btn_y0 + (btn_y1 - btn_y0 - ch) // 2 - 8),
+        cta_label,
+        font=chan_font,
+        fill=(22, 22, 24, 255),
+    )
+
+    hint_font = _load_pil_font(34, bold=False)
+    hint_txt = "Ежедневные подборки выгодных подарков"
+    hb2 = draw.textbbox((0, 0), hint_txt, font=hint_font)
+    draw.text(
+        ((NY_VIDEO_WIDTH - (hb2[2] - hb2[0])) // 2, card_y0 + 690),
+        hint_txt,
+        font=hint_font,
+        fill=(198, 208, 228, 255),
+    )
+
+    cta_path = work_dir / "slide_final_cta.png"
+    canvas.convert("RGB").save(cta_path, format="PNG")
+    return cta_path
+
+
 def resolve_cyrillic_font() -> str:
     """Возвращает путь к системному шрифту с поддержкой кириллицы (или пустую строку)."""
-    for candidate in _CYRILLIC_FONT_CANDIDATES:
+    for candidate in (*_FONT_BOLD_CANDIDATES, *_FONT_REGULAR_CANDIDATES):
         if Path(candidate).is_file():
             return candidate
     return ""
-
-
-def _ffmpeg_filter_path(path: Path | str) -> str:
-    return str(path).replace("\\", "/").replace(":", "\\:")
 
 
 def build_ffmpeg_slideshow_command(
@@ -321,67 +585,65 @@ def build_ffmpeg_slideshow_command(
     *,
     work_dir: Path,
     channel_mention: str,
+    titles: list[str] | None = None,
     font_path: str = "",
 ) -> list[str]:
-    """Собирает команду ffmpeg для вертикального слайдшоу 1080x1920 (12–15 сек)."""
+    """Собирает команду ffmpeg для вертикального Shorts/Reels слайдшоу 1080x1920 (12–15 сек)."""
     if not image_paths or len(image_paths) != len(prices):
         raise ValueError("image_paths и prices должны быть непустыми и одинаковой длины")
 
-    total_slides = len(image_paths) + 1
-    xfade_dur = 0.5
+    resolved_titles = titles if titles and len(titles) == len(image_paths) else [""] * len(image_paths)
+    n_products = len(image_paths)
+    xfade_dur = NY_TRANSITION_DURATION
+    cta_dur = NY_CTA_DURATION
     target_total = 13.5
-    slide_dur = round((target_total + (total_slides - 1) * xfade_dur) / total_slides, 2)
-
-    font_opt = f"fontfile={_ffmpeg_filter_path(font_path)}:" if font_path else ""
-
-    header_file = work_dir / "header.txt"
-    header_file.write_text(NY_VIDEO_HEADER, encoding="utf-8")
-
-    cta_title_file = work_dir / "cta_title.txt"
-    cta_title_file.write_text("Все ссылки и скидки\nв нашем Telegram:", encoding="utf-8")
-
-    cta_channel_file = work_dir / "cta_channel.txt"
-    cta_channel_file.write_text((channel_mention or "@yanmarket").strip(), encoding="utf-8")
+    # total = n_products * slide_dur + cta_dur - n_products * xfade_dur
+    slide_dur = round((target_total - cta_dur + n_products * xfade_dur) / n_products, 2)
+    slide_frames = max(25, int(round(slide_dur * NY_VIDEO_FPS)))
 
     cmd: list[str] = ["ffmpeg", "-y"]
-    for img_path in image_paths:
-        cmd.extend(["-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(img_path)])
-    cmd.extend(["-f", "lavfi", "-t", f"{slide_dur:.2f}", "-i", "color=c=#141824:s=1080x1920:r=25"])
-
     filter_parts: list[str] = []
-    header_tf = _ffmpeg_filter_path(header_file)
+    input_idx = 0
+    first_bg_path: Path | None = None
 
-    for idx, raw_price in enumerate(prices):
-        price_file = work_dir / f"price_{idx}.txt"
-        price_file.write_text(format_price_label(raw_price), encoding="utf-8")
-        price_tf = _ffmpeg_filter_path(price_file)
+    for idx, (img_path, price, title) in enumerate(zip(image_paths, prices, resolved_titles)):
+        bg_path, card_path, overlay_path = _render_slide_assets(img_path, price, title, work_dir, idx)
+        if first_bg_path is None:
+            first_bg_path = bg_path
+
+        bg_in = input_idx
+        card_in = input_idx + 1
+        ov_in = input_idx + 2
+        input_idx += 3
+
+        cmd.extend(["-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(bg_path)])
+        cmd.extend(["-i", str(card_path)])
+        cmd.extend(["-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(overlay_path)])
+
+        # Плавный Ken Burns зум ~4% на карточке товара + наложение оверлея
         filter_parts.append(
-            f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#141824,setsar=1,fps=25,format=yuv420p,"
-            f"drawbox=x=0:y=0:w=1080:h=210:color=#0B0E17@0.78:t=fill,"
-            f"drawbox=x=180:y=1580:w=720:h=150:color=#E53935@0.92:t=fill,"
-            f"drawtext={font_opt}textfile='{header_tf}':fontcolor=white:fontsize=46:x=(w-text_w)/2:y=82,"
-            f"drawtext={font_opt}textfile='{price_tf}':fontcolor=white:fontsize=74:x=(w-text_w)/2:y=1618"
-            f"[v{idx}]"
+            f"[{card_in}:v]scale=1720:1720,"
+            f"zoompan=z='1+0.04*on/{slide_frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={slide_frames}:s=860x860:fps={NY_VIDEO_FPS}[cz{idx}]"
+        )
+        filter_parts.append(f"[{bg_in}:v][cz{idx}]overlay=(W-w)/2:290:shortest=1[cb{idx}]")
+        filter_parts.append(
+            f"[cb{idx}][{ov_in}:v]overlay=0:0:shortest=1,fps={NY_VIDEO_FPS},setsar=1,format=yuv420p[v{idx}]"
         )
 
-    cta_idx = len(image_paths)
-    cta_title_tf = _ffmpeg_filter_path(cta_title_file)
-    cta_chan_tf = _ffmpeg_filter_path(cta_channel_file)
-    filter_parts.append(
-        f"[{cta_idx}:v]setsar=1,fps=25,format=yuv420p,"
-        f"drawtext={font_opt}textfile='{header_tf}':fontcolor=#FFD54F:fontsize=50:x=(w-text_w)/2:y=560,"
-        f"drawtext={font_opt}textfile='{cta_title_tf}':fontcolor=white:fontsize=56:line_spacing=20:x=(w-text_w)/2:y=820,"
-        f"drawtext={font_opt}textfile='{cta_chan_tf}':fontcolor=#4FC3F7:fontsize=64:x=(w-text_w)/2:y=1080"
-        f"[v{cta_idx}]"
-    )
+    assert first_bg_path is not None
+    cta_path = _render_final_cta_slide(first_bg_path, channel_mention or "@lovec_ym", work_dir)
+    cta_in = input_idx
+    cmd.extend(["-loop", "1", "-t", f"{cta_dur:.2f}", "-i", str(cta_path)])
+    filter_parts.append(f"[{cta_in}:v]fps={NY_VIDEO_FPS},setsar=1,format=yuv420p[v{n_products}]")
 
     prev_label = "v0"
+    total_slides = n_products + 1
     for idx in range(1, total_slides):
         offset = round(idx * (slide_dur - xfade_dur), 2)
         out_label = "vout" if idx == total_slides - 1 else f"xf{idx}"
         filter_parts.append(
-            f"[{prev_label}][v{idx}]xfade=transition=fade:duration={xfade_dur:.2f}:offset={offset:.2f}[{out_label}]"
+            f"[{prev_label}][v{idx}]xfade=transition=slideleft:duration={xfade_dur:.2f}:offset={offset:.2f}[{out_label}]"
         )
         prev_label = out_label
 
@@ -400,37 +662,59 @@ def build_ffmpeg_slideshow_command(
             "-movflags",
             "+faststart",
             "-r",
-            "25",
+            str(NY_VIDEO_FPS),
             str(output_path),
         ]
     )
     return cmd
 
 
-async def _prepare_slide_images(items: list[dict[str, Any]], work_dir: Path, direct: bool = True) -> tuple[list[Path], list[str]]:
+async def _prepare_slide_images(
+    items: list[dict[str, Any]],
+    work_dir: Path,
+    direct: bool = True,
+) -> tuple[list[Path], list[str], list[str]]:
     image_paths: list[Path] = []
     prices: list[str] = []
+    titles: list[str] = []
 
     for idx, item in enumerate(items):
-        dest = work_dir / f"slide_{idx}.jpg"
-        photo_ref = str(item.get("photo_ref") or "").strip()
+        dest = work_dir / f"slide_src_{idx}.png"
         photo_url = str(item.get("photo_url") or "").strip()
+        photo_ref = str(item.get("photo_ref") or "").strip()
+        raw_bytes: bytes | None = None
 
-        if photo_ref and Path(photo_ref).is_file():
-            shutil.copy2(photo_ref, dest)
-        elif photo_url.startswith(("http://", "https://")) or photo_ref.startswith(("http://", "https://")):
-            url = photo_url if photo_url.startswith(("http://", "https://")) else photo_ref
-            downloaded = await download_product_images([url], max_images=1, direct=direct)
-            if not downloaded:
-                continue
-            dest.write_bytes(downloaded[0])
-        else:
+        # Приоритет 1: прямой URL чистой картинки товара (без соседних карточек карусели)
+        if photo_url.startswith(("http://", "https://")):
+            downloaded = await download_product_images([photo_url], max_images=1, direct=direct)
+            if downloaded:
+                raw_bytes = downloaded[0]
+
+        # Приоритет 2: локальный photo_ref (или URL) с автообрезкой левой карточки при необходимости
+        if raw_bytes is None and photo_ref:
+            if Path(photo_ref).is_file():
+                raw_bytes = Path(photo_ref).read_bytes()
+            elif photo_ref.startswith(("http://", "https://")):
+                downloaded = await download_product_images([photo_ref], max_images=1, direct=direct)
+                if downloaded:
+                    raw_bytes = downloaded[0]
+
+        if not raw_bytes:
+            continue
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                clean = extract_clean_product_image(img)
+                clean.save(dest, format="PNG")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось декодировать фото для слайда #%s: %s", idx, exc)
             continue
 
         image_paths.append(dest)
         prices.append(str(item.get("price") or ""))
+        titles.append(str(item.get("title") or ""))
 
-    return image_paths, prices
+    return image_paths, prices, titles
 
 
 def _run_ffmpeg_sync(cmd: list[str]) -> None:
@@ -478,7 +762,7 @@ async def run_daily_ny_video_job(
 
     with tempfile.TemporaryDirectory(prefix="ny_video_") as tmpdir:
         work_dir = Path(tmpdir)
-        image_paths, prices = await _prepare_slide_images(
+        image_paths, prices, titles = await _prepare_slide_images(
             items, work_dir, direct=getattr(config, "direct_image_download", True)
         )
         if len(image_paths) < min_items:
@@ -491,7 +775,8 @@ async def run_daily_ny_video_job(
             prices,
             output_path,
             work_dir=work_dir,
-            channel_mention=config.channel_id,
+            channel_mention=config.channel_id or "@lovec_ym",
+            titles=titles,
             font_path=resolve_cyrillic_font(),
         )
         if render_fn is not None:
@@ -508,7 +793,7 @@ async def run_daily_ny_video_job(
         last_exc: Exception | None = None
         caption = (
             f"🎄 <b>{NY_VIDEO_HEADER}</b> ({date_key})\n"
-            f"Собрано товаров: {len(image_paths)} | Канал: {html.escape(config.channel_id)}"
+            f"Собрано товаров: {len(image_paths)} | Канал: {html.escape(config.channel_id or '@lovec_ym')}"
         )
 
         for attempt in range(1, attempts + 1):
@@ -518,8 +803,8 @@ async def run_daily_ny_video_job(
                     video=FSInputFile(str(output_path)),
                     caption=caption,
                     parse_mode="HTML",
-                    width=1080,
-                    height=1920,
+                    width=NY_VIDEO_WIDTH,
+                    height=NY_VIDEO_HEIGHT,
                     supports_streaming=True,
                 )
                 db.mark_ny_video_sent(date_key)

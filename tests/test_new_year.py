@@ -21,6 +21,7 @@ from new_year import (
     NY_VIDEO_HEADER,
     build_ffmpeg_slideshow_command,
     collect_daily_ny_items,
+    extract_clean_product_image,
     is_new_year_period,
     is_valid_cc_link,
     run_daily_ny_video_job,
@@ -206,6 +207,22 @@ async def test_ny_slot_price_thresholds_dedup_cc_and_daily_limit(db, fake_bot, t
     assert created_over_limit == []
 
 
+def test_extract_clean_product_image_crops_carousel_card() -> None:
+    # Имитация карусели 840x980 из card_renderer: левая карточка (x=16..598) + белый зазор (x=598..610) + правый сосед (x=610..840)
+    card = Image.new("RGB", (840, 980), (255, 255, 255))
+    for x in range(16, 598):
+        for y in range(16, 796):
+            card.putpixel((x, y), (30, 120, 220))
+    for x in range(610, 840):
+        for y in range(16, 796):
+            card.putpixel((x, y), (220, 40, 40))
+
+    cropped = extract_clean_product_image(card)
+    assert cropped.size == (582, 780)
+    # Правый сосед не должен попасть в кадр
+    assert cropped.getpixel((cropped.width - 5, 100)) == (30, 120, 220)
+
+
 def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
     imgs: list[Path] = []
     for idx, color in enumerate(((210, 60, 60), (60, 160, 90), (60, 110, 210))):
@@ -219,14 +236,23 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
         ["990", "2490", "4990"],
         out_mp4,
         work_dir=tmp_path,
-        channel_mention="@yanmarket_test",
+        channel_mention="@lovec_ym",
+        titles=[
+            "Термокружка подарочная из нержавеющей стали",
+            "Беспроводные наушники TWS с шумоподавлением",
+            "Умная колонка с голосовым помощником",
+        ],
     )
     joined = " ".join(cmd)
     assert cmd[0] == "ffmpeg"
-    assert "1080:1920" in joined
-    assert "xfade=transition=fade" in joined
-    assert (tmp_path / "header.txt").read_text(encoding="utf-8") == NY_VIDEO_HEADER
-    assert "@yanmarket_test" in (tmp_path / "cta_channel.txt").read_text(encoding="utf-8")
+    assert "zoompan=" in joined
+    assert "xfade=transition=slideleft:duration=0.25" in joined
+    assert (tmp_path / "slide_bg_0.png").is_file()
+    assert (tmp_path / "slide_card_0.png").is_file()
+    assert (tmp_path / "slide_overlay_0.png").is_file()
+    assert (tmp_path / "slide_final_cta.png").is_file()
+    assert Image.open(tmp_path / "slide_bg_0.png").size == (1080, 1920)
+    assert Image.open(tmp_path / "slide_final_cta.png").size == (1080, 1920)
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg не установлен на хосте; dry-run прогоняется в контейнере")
