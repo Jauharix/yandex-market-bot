@@ -474,8 +474,8 @@ def _render_slide_assets(
     bg_path = work_dir / f"slide_bg_{idx}.png"
     bg.save(bg_path, format="PNG")
 
-    # 2. Карточка товара 760x960 с cover-кропом (без белых полей по бокам) для плавного Ken Burns зума
-    card_w = 760
+    # 2. Карточка товара 780x960 с cover-кропом (без белых полей по бокам) для плавного Ken Burns зума
+    card_w = 780
     card_h = 960
     card_raw = ImageOps.fit(
         clean_img,
@@ -714,11 +714,11 @@ def build_ffmpeg_slideshow_command(
         cmd.extend(["-i", str(card_path)])
         cmd.extend(["-loop", "1", "-t", f"{slide_dur:.2f}", "-i", str(overlay_path)])
 
-        # Плавный Ken Burns зум ~4% на cover-кроп карточке товара 760x960 + наложение оверлея
+        # Плавный Ken Burns зум ~4% на cover-кроп карточке товара 780x960 + наложение оверлея
         filter_parts.append(
-            f"[{card_in}:v]scale=1520:1920,"
+            f"[{card_in}:v]scale=1560:1920,"
             f"zoompan=z='1+0.04*on/{slide_frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={slide_frames}:s=760x960:fps={NY_VIDEO_FPS}[cz{idx}]"
+            f"d={slide_frames}:s=780x960:fps={NY_VIDEO_FPS}[cz{idx}]"
         )
         filter_parts.append(f"[{bg_in}:v][cz{idx}]overlay=(W-w)/2:260:shortest=1[cb{idx}]")
         filter_parts.append(

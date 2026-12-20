@@ -16,7 +16,7 @@ import pytest
 
 import bot as bot_module
 from deal_finder import DealCandidate
-from llm import format_telegram_post, strip_ai_cliches
+from llm import _EMOJI_RE, format_telegram_post, strip_ai_cliches
 from new_year import (
     NEW_YEAR_SLOTS,
     NY_VIDEO_HEADER,
@@ -263,21 +263,32 @@ def test_font_glyphs_and_title_truncation() -> None:
 
 
 def test_strip_ai_cliches_filter() -> None:
-    raw = "Незаменимый помощник и идеальное решение для кухни — инновационный отпариватель!"
+    raw = (
+        "Идеальный подарок, незаменимый помощник и стильный и функциональный гаджет! "
+        "Уникальное предложение — порадует любого!!! Не упустите шанс!!!"
+    )
     cleaned = strip_ai_cliches(raw)
     low = cleaned.lower()
-    assert "незаменимый помощник" not in low
-    assert "идеальное решение" not in low
-    assert "инновационный" not in low
-    assert "отпариватель" in low
+    for banned in (
+        "идеальный подарок",
+        "незаменимый помощник",
+        "стильный и функциональный",
+        "уникальное предложение",
+        "порадует любого",
+        "не упустите шанс",
+    ):
+        assert banned not in low
+    assert "!!!" not in cleaned
+    assert "!!" not in cleaned
+    assert "гаджет" in low
 
     post = format_telegram_post(
         {
-            "problem": "Это идеальное решение для дома.",
-            "pros": ["Успейте купить сегодня", "Лёгкий корпус"],
+            "problem": "🎁🔥❄️🎄⭐ Это идеальный подарок и идеальное решение для дома!!!",
+            "pros": ["Успейте купить сегодня 🔥", "Лёгкий корпус"],
             "con": "Подарите себе короткий провод.",
             "who_for": "Лучший выбор для поездок.",
-            "cta": "Посмотреть цену",
+            "cta": "Не упустите шанс посмотреть цену",
         },
         "https://market.yandex.ru/cc/TEST",
         "ERID1",
@@ -285,10 +296,17 @@ def test_strip_ai_cliches_filter() -> None:
         "Реклама.",
     )
     low_post = post.lower()
-    assert "идеальное решение" not in low_post
-    assert "успейте купить" not in low_post
-    assert "подарите себе" not in low_post
-    assert "лучший выбор" not in low_post
+    for banned in (
+        "идеальный подарок",
+        "идеальное решение",
+        "успейте купить",
+        "подарите себе",
+        "лучший выбор",
+        "не упустите шанс",
+    ):
+        assert banned not in low_post
+    assert "!!!" not in post
+    assert len(_EMOJI_RE.findall(post)) <= 3
 
 
 def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
@@ -315,7 +333,7 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
     joined = " ".join(cmd)
     assert cmd[0] == "ffmpeg"
     assert "zoompan=" in joined
-    assert "s=760x960" in joined
+    assert "s=780x960" in joined
     assert "xfade=transition=slideleft:duration=0.25" in joined
     assert "aevalsrc=" in joined
     assert "afade=t=in" in joined and "afade=t=out" in joined
@@ -325,11 +343,11 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path) -> None:
     assert (tmp_path / "slide_final_cta.png").is_file()
     assert Image.open(tmp_path / "slide_bg_0.png").size == (1080, 1920)
     card_0 = Image.open(tmp_path / "slide_card_0.png").convert("RGB")
-    assert card_0.size == (760, 960)
+    assert card_0.size == (780, 960)
     # Без белых полос по бокам/сверху: края заполнены цветом фото (210, 60, 60)
     assert card_0.getpixel((5, 480)) == (210, 60, 60)
-    assert card_0.getpixel((754, 480)) == (210, 60, 60)
-    assert card_0.getpixel((380, 5)) == (210, 60, 60)
+    assert card_0.getpixel((774, 480)) == (210, 60, 60)
+    assert card_0.getpixel((390, 5)) == (210, 60, 60)
     assert Image.open(tmp_path / "slide_final_cta.png").size == (1080, 1920)
 
     if shutil.which("ffmpeg") is None:

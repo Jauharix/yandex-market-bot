@@ -10,7 +10,7 @@ import html
 import re
 from typing import Any
 
-from llm import GeneratedContent, build_ad_label, strip_ai_cliches, strip_html_tags
+from llm import GeneratedContent, build_ad_label, limit_emojis, strip_ai_cliches, strip_html_tags
 
 
 def _money(value: Any) -> str:
@@ -200,14 +200,14 @@ def build_minimal_post(
     if show_ad_footer:
         label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
         blocks.append(f"<i>{html.escape(label)}</i>")
-    text = "\n".join(blocks)
+    text = limit_emojis("\n".join(blocks))
 
     # Жёсткий лимит: режем только название, ссылку и маркировку не трогаем
     if len(strip_html_tags(text)) > max_visible_chars:
         excess = len(strip_html_tags(text)) - max_visible_chars
         title = short_title(title, max(20, len(title) - excess - 1))
         blocks[0] = f"<b>{html.escape(title)}</b>"
-        text = "\n".join(blocks)
+        text = limit_emojis("\n".join(blocks))
     return text
 
 
