@@ -54,6 +54,14 @@ from market_research import (
     fetch_yandex_candidate,
     find_deals,
 )
+from new_year import (
+    NEW_YEAR_SLOTS,
+    NY_VIDEO_HOUR,
+    NY_VIDEO_MINUTE,
+    is_new_year_period,
+    run_daily_ny_video_job,
+    run_new_year_slot,
+)
 from monetization import (
     BLOCKED_STATUS,
     block_unmonetized,
@@ -1560,6 +1568,10 @@ async def run_auto_deal_cycle(
         tz = timezone.utc
     current_local = now_local or datetime.now(tz)
 
+    if is_new_year_period(current_local, config.timezone):
+        logger.debug("Обычный автопоиск пропущен: активен предновогодний режим (21–30.12.2026)")
+        return 0
+
     if not is_within_post_window(current_local, config.post_window_start, config.post_window_end):
         logger.debug("Автопоиск пропущен: вне окна %s–%s", config.post_window_start, config.post_window_end)
         return 0
@@ -1650,6 +1662,21 @@ async def main() -> None:
         trigger=CronTrigger(hour=config.daily_digest_hour, minute=0, timezone=config.timezone),
         args=[bot, db, config],
         id="daily_digest_job",
+        replace_existing=True,
+    )
+    for ny_slot in NEW_YEAR_SLOTS:
+        scheduler.add_job(
+            run_new_year_slot,
+            trigger=CronTrigger(hour=ny_slot.hour, minute=ny_slot.minute, timezone=config.timezone),
+            args=[bot, db, config, affiliate, ny_slot],
+            id=f"ny_gift_slot_{ny_slot.slot_id}",
+            replace_existing=True,
+        )
+    scheduler.add_job(
+        run_daily_ny_video_job,
+        trigger=CronTrigger(hour=NY_VIDEO_HOUR, minute=NY_VIDEO_MINUTE, timezone=config.timezone),
+        args=[bot, db, config],
+        id="ny_daily_video_job",
         replace_existing=True,
     )
     scheduler.start()

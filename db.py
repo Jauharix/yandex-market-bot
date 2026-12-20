@@ -426,6 +426,57 @@ class Database:
             ).fetchone()
         return int(row["cnt"]) if row else 0
 
+    def list_published_today_posts(
+        self,
+        tz_name: str = "Europe/Moscow",
+        *,
+        user_note_prefix: str = "",
+        now_local: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Возвращает опубликованные за текущие сутки в `tz_name` посты (опционально с префиксом user_note)."""
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = timezone.utc
+        current_local = now_local or datetime.now(tz)
+        if current_local.tzinfo is None:
+            current_local = current_local.replace(tzinfo=tz)
+        start_local = current_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_utc_iso = start_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            if user_note_prefix:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM posts
+                    WHERE status = 'published'
+                      AND published_at IS NOT NULL
+                      AND published_at >= ?
+                      AND user_note LIKE ?
+                    ORDER BY published_at ASC, id ASC
+                    """,
+                    (start_utc_iso, f"{user_note_prefix}%"),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM posts
+                    WHERE status = 'published'
+                      AND published_at IS NOT NULL
+                      AND published_at >= ?
+                    ORDER BY published_at ASC, id ASC
+                    """,
+                    (start_utc_iso,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_ny_video_sent(self, date_str: str) -> bool:
+        """Проверяет, отправлялся ли уже ежедневный новогодний ролик за дату YYYY-MM-DD."""
+        return bool(self.get_setting(f"ny_video_sent:{date_str}"))
+
+    def mark_ny_video_sent(self, date_str: str) -> None:
+        """Фиксирует в БД факт отправки ежедневного новогоднего ролика за дату YYYY-MM-DD."""
+        self.set_setting(f"ny_video_sent:{date_str}", utc_now_iso())
+
     def get_setting(self, key: str, default: str = "") -> str:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
