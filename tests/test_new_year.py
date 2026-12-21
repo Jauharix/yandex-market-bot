@@ -315,15 +315,36 @@ def test_strip_ai_cliches_filter() -> None:
 
 
 def test_gift_blacklist_and_priority_slots() -> None:
+    from deal_finder import filter_candidate, is_blocked_consumer_product
+
+    cfg = make_config(min_rating=4.0, min_reviews=10, min_discount_pct=15.0, max_discount_pct=70.0)
     for bad in (
         "Лазерный нивелир HORDER LSK-4D, 16 линий",
+        "Лазерный уровень 360 градусов",
         "Перфоратор электрический Bosch GBH",
+        "Болгарка УШМ 125 мм",
+        "Сварочный аппарат инверторный",
+        "Штроборез строительный",
+        "Бетономешалка 140 литров",
         "Смеситель для кухни с гибким изливом",
         "Моторное масло Shell Helix 5W-40",
         "Корм для кошек сухой 2 кг",
         "Стиральный порошок автомат 6 кг",
     ):
         assert is_gift_suitable(bad) is False, f"Должен отсеяться: {bad}"
+
+    for tool in (
+        "Лазерный нивелир HORDER LSK-4D, 16 линий",
+        "Лазерный уровень 360 градусов",
+        "Перфоратор электрический Bosch GBH",
+        "Болгарка УШМ 125 мм",
+        "Сварочный аппарат инверторный",
+        "Штроборез строительный",
+        "Бетономешалка 140 литров",
+    ):
+        assert is_blocked_consumer_product(tool) is True, f"Должен блокироваться в filter_candidate: {tool}"
+        ok, reason = filter_candidate(_make_deal(product_id="t", title=tool, price=3500.0), cfg, require_reward=False)
+        assert ok is False and "строительн" in reason.lower()
 
     for good in (
         "Беспроводные наушники TWS Xiaomi",
@@ -335,6 +356,7 @@ def test_gift_blacklist_and_priority_slots() -> None:
         "Подарочный набор косметики",
     ):
         assert is_gift_suitable(good) is True, f"Должен пройти: {good}"
+        assert is_blocked_consumer_product(good) is False
 
     all_queries = " ".join(q for slot in NEW_YEAR_SLOTS for q in slot.queries).lower()
     assert "нивелир" not in all_queries

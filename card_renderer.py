@@ -428,22 +428,12 @@ def render_product_card(
             decoded = _decode_image_bytes(raw)
             if decoded is None:
                 continue
-            if not decoded_imgs:
-                decoded_imgs.append(decoded)
-            elif not _images_visually_similar(decoded_imgs[0], decoded):
-                decoded_imgs.append(decoded)
-            if len(decoded_imgs) >= 2:
-                break
+            decoded_imgs.append(decoded)
+            break
 
-    # Компактные пропорции карточки (width/height >= 0.78, без серых полос Telegram по бокам):
-    # - при 2 фото (карусель 72% + 26%) высота области фото = 780 px
-    # - при 1 фото высота области фото ограничена 820 px (contain на белом фоне без обрезки верха)
-    if len(decoded_imgs) >= 2:
-        left_w = int(round(content_width * 0.72))
-        photo_height = 780
-    else:
-        left_w = content_width
-        photo_height = 820
+    # Всегда рендерим строго 1 главное фото товара на всю ширину карточки (без соседа из карусели справа)
+    left_w = content_width
+    photo_height = 820
 
     bold_font = _load_font(28, bold=True)
     regular_font = _load_font(28, bold=False)
@@ -469,32 +459,11 @@ def render_product_card(
     total_height = pad + photo_height + 20 + title_h + meta_gap + meta_h + bottom_pad
     base = Image.new("RGBA", (width, total_height), (*_CARD_BG, 255))
 
-    # Верхняя область фото: 2 фото (карусель без обрезки верха, правое фото во всю высоту с левого края) или 1 фото
-    if len(decoded_imgs) >= 2:
-        right_w = width - (pad + left_w + photo_gap)
+    # Верхняя область фото: строго 1 главное фото товара без обрезки и без соседних карточек
+    if decoded_imgs:
         slot_1 = _fit_photo_slot(
             decoded_imgs[0],
             (left_w, photo_height),
-            radius=radius,
-            right_rounded=True,
-            crop_to_fill=True,
-            centering=(0.5, 0.0),
-        )
-        slot_2 = _fit_photo_slot(
-            decoded_imgs[1],
-            (right_w, photo_height),
-            radius=radius,
-            right_rounded=False,
-            crop_to_fill=True,
-            force_cover=True,
-            centering=(0.0, 0.0),
-        )
-        base.alpha_composite(slot_1, (pad, pad))
-        base.alpha_composite(slot_2, (pad + left_w + photo_gap, pad))
-    elif len(decoded_imgs) == 1:
-        slot_1 = _fit_photo_slot(
-            decoded_imgs[0],
-            (content_width, photo_height),
             radius=radius,
             right_rounded=True,
             crop_to_fill=False,

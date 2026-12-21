@@ -34,7 +34,7 @@ def test_format_compact_count() -> None:
     assert format_compact_count(927) == "927"
 
 
-def test_render_mobile_card_white_bg_two_photos_carousel() -> None:
+def test_render_mobile_card_white_bg_single_photo_only_no_neighbor() -> None:
     product = {
         "brand": "Xiaomi",
         "title": "Беспроводные наушники Redmi Buds 6 с шумоподавлением и быстрой зарядкой",
@@ -44,7 +44,7 @@ def test_render_mobile_card_white_bg_two_photos_carousel() -> None:
     }
     raw = render_product_card(
         product,
-        [_img_bytes((220, 40, 40)), _img_bytes((40, 120, 220), fmt="WEBP")],
+        [_img_bytes((220, 40, 40), size=(600, 600)), _img_bytes((40, 120, 220), size=(600, 600), fmt="WEBP")],
     )
     assert raw[:8] == b"\x89PNG\r\n\x1a\n"
     with Image.open(io.BytesIO(raw)) as img:
@@ -53,6 +53,9 @@ def test_render_mobile_card_white_bg_two_photos_carousel() -> None:
         # Проверяем чистый белый фон по краям (без серой рамки)
         assert img.getpixel((2, 2)) == (255, 255, 255)
         assert img.getpixel((837, img.height - 3)) == (255, 255, 255)
+        # Даже если переданы 2 фото, синее соседнее фото справа не должно попадать в карточку
+        right_side_px = img.getpixel((760, 400))
+        assert right_side_px[0] > 180 and right_side_px[2] < 80
 
 
 def test_render_mobile_card_single_photo_3_4_never_crops_top() -> None:
@@ -208,14 +211,16 @@ def test_render_drops_visually_identical_second_photo_and_uses_single_mode() -> 
         assert img.height == 914
 
 
-def test_carousel_right_slot_fills_full_photo_height_when_photos_differ() -> None:
-    # Два совершенно разных фото (красное и синее), правое должно занять всю высоту 780px (без сжатия в квадратик)
+def test_render_ignores_second_photo_no_carousel_neighbor() -> None:
+    # Два совершенно разных фото (красное и синее): карточка всегда рендерит только 1-е фото без соседа справа
     img1 = _img_bytes((210, 45, 45), size=(600, 800))
-    img2 = _img_bytes((30, 110, 220), size=(800, 400))  # широкое 2-е фото тоже тянется на всю высоту правого слота
-    raw = render_product_card({"brand": "Test", "title": "Два разных фото"}, [img1, img2])
-    with Image.open(io.BytesIO(raw)) as img:
-        # Правый слот начинается с x = 16 + round(808*0.72) + 12 = 610, проверяем x=760 вверху и внизу (y=36 и y=770)
+    img2 = _img_bytes((30, 110, 220), size=(800, 400))
+    single_raw = render_product_card({"brand": "Test", "title": "Два разных фото"}, [img1])
+    both_raw = render_product_card({"brand": "Test", "title": "Два разных фото"}, [img1, img2])
+    assert both_raw == single_raw
+    with Image.open(io.BytesIO(both_raw)) as img:
+        # Правый край не содержит синего цвета второго фото
         top_right = img.getpixel((760, 36))
         bottom_right = img.getpixel((760, 770))
-        assert top_right[2] > 170 and top_right[0] < 80
-        assert bottom_right[2] > 170 and bottom_right[0] < 80
+        assert not (top_right[2] > 170 and top_right[0] < 80)
+        assert not (bottom_right[2] > 170 and bottom_right[0] < 80)

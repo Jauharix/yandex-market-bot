@@ -318,6 +318,24 @@ def build_wb_compare_query(brand: str, title: str) -> str:
     return " ".join(tokens[:5])[:60] or (title or "")[:60]
 
 
+CONSTRUCTION_STOP_RE = re.compile(
+    r"("
+    r"лазерн\w*\s+уровен|нивелир|перфоратор|болгарк|ушм\b|сварочн|штроборез|"
+    r"бетономешалк|шуруповерт|шуруповёрт|отбойный\s+молоток|плиткорез|"
+    r"гайковерт|гайковёрт|бензопил|циркулярн\w*\s+пил|стройматериал"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_blocked_consumer_product(title: str, category: str = "") -> bool:
+    """Возвращает True для строительного инструмента и стройматериалов (не для массовой/подарочной ленты)."""
+    text = f"{title or ''} {category or ''}".strip()
+    if not text:
+        return False
+    return CONSTRUCTION_STOP_RE.search(text) is not None
+
+
 def filter_candidate(
     candidate: DealCandidate,
     config: Config,
@@ -325,6 +343,8 @@ def filter_candidate(
     require_reward: bool = True,
 ) -> tuple[bool, str]:
     """Жёсткий фильтр «Двойная выгода»: качество для подписчика + подтверждённая награда владельца."""
+    if is_blocked_consumer_product(candidate.title, candidate.category):
+        return False, "исключённая категория (строительный инструмент/стройматериалы)"
     if candidate.stock_count is not None and candidate.stock_count <= 0:
         return False, "нет в наличии (stockAmount == 0)"
     if candidate.price < config.deal_min_price or candidate.price > config.deal_max_price:

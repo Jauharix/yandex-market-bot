@@ -68,6 +68,10 @@ def _parse_int_price(value: Any) -> int | None:
         return None
 
 
+def _format_rub(value: int) -> str:
+    return f"{value:,}".replace(",", "\u00a0") + "\u00a0₽"
+
+
 def build_cozy_caption(
     product_info: dict[str, Any],
     affiliate_url: str,
@@ -77,10 +81,11 @@ def build_cozy_caption(
     *,
     show_erid: bool = False,
 ) -> str:
-    """Ультра-минималистичный caption поста для канала (COZY SALE / ELECTRONIC SALES).
+    """Компактный HTML-caption поста для канала (@lovec_ym).
 
     Формат:
-      1) "{OLD_PRICE} > {NEW_PRICE}" (целые числа без ₽; если старой цены нет — "{NEW_PRICE}")
+      1) "<s>34 692 ₽</s> → <b>19 576 ₽</b> (−44%)" (если есть старая цена > новой),
+         иначе "<b>19 576 ₽</b>"
       2) "{REF_URL}" (чистая ссылка https://market.yandex.ru/cc/...)
       3) Опционально: пустая строка + только код промокода (например "NOV500"), без слова "Промокод:"
       4) Опционально (только при show_erid=True): маркировка erid
@@ -89,12 +94,18 @@ def build_cozy_caption(
     old_price = _parse_int_price(product_info.get("old_price"))
 
     if new_price is not None and old_price is not None and old_price > new_price:
-        lines = [f"{old_price} > {new_price}"]
+        discount_pct = int(round((old_price - new_price) / old_price * 100))
+        old_str = _format_rub(old_price)
+        new_str = _format_rub(new_price)
+        if discount_pct > 0:
+            lines = [f"<s>{old_str}</s> → <b>{new_str}</b> (−{discount_pct}%)"]
+        else:
+            lines = [f"<s>{old_str}</s> → <b>{new_str}</b>"]
     elif new_price is not None:
-        lines = [f"{new_price}"]
+        lines = [f"<b>{_format_rub(new_price)}</b>"]
     else:
         raw_price = re.sub(r"\s*₽\s*", "", str(product_info.get("price") or "").strip())
-        lines = [html.escape(raw_price)] if raw_price else ["Цена в карточке"]
+        lines = [f"<b>{html.escape(raw_price)}\u00a0₽</b>"] if raw_price else ["Цена в карточке"]
 
     clean_url = (affiliate_url or "").strip()
     lines.append(html.escape(clean_url, quote=True) if clean_url else "Ссылка появится здесь")

@@ -334,7 +334,7 @@ async def build_and_render_cozy_post(
     photo_ref = str(info.get("photo_ref") or info.get("photo_url") or "")
     downloaded: list[bytes] = []
     if image_urls:
-        downloaded = await download_product_images(image_urls[:2], max_images=2, direct=direct_dl)
+        downloaded = await download_product_images(image_urls[:2], max_images=1, direct=direct_dl)
 
     if require_photo and not downloaded:
         logger.warning("Пропуск '%s': не удалось скачать ни одного реального фото", info.get("title", "")[:50])

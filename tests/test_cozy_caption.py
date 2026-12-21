@@ -1,4 +1,4 @@
-"""Тесты ультра-минималистичного 2-строчного caption (COZY SALE / ELECTRONIC SALES) и флага SHOW_ERID."""
+"""Тесты компактного HTML-caption (@lovec_ym) и флага SHOW_ERID."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from postcard import attach_partner_link, build_cozy_caption
 CC_URL = "https://market.yandex.ru/cc/COZY123"
 
 
-def test_cozy_caption_strict_two_lines_no_currency_no_competitors() -> None:
+def test_cozy_caption_formats_price_discount_and_html() -> None:
     caption = build_cozy_caption(
         {
-            "old_price": 1990,
-            "price": 1290,
-            "wb_price": 1850,
-            "ozon_price": 1790,
+            "old_price": 34692,
+            "price": 19576,
+            "wb_price": 18500,
+            "ozon_price": 17900,
             "promo_code": "",
         },
         CC_URL,
@@ -23,37 +23,41 @@ def test_cozy_caption_strict_two_lines_no_currency_no_competitors() -> None:
         ad_label_template="Реклама. erid: {erid}",
         show_erid=False,
     )
-    lines = strip_html_tags(caption).splitlines()
-    assert lines == [
-        "1990 > 1290",
+    assert caption.splitlines() == [
+        "<s>34\u00a0692\u00a0₽</s> → <b>19\u00a0576\u00a0₽</b> (−44%)",
         CC_URL,
     ]
-    assert "₽" not in caption
+    assert strip_html_tags(caption).splitlines() == [
+        "34\u00a0692\u00a0₽ → 19\u00a0576\u00a0₽ (−44%)",
+        CC_URL,
+    ]
     assert "WB" not in caption and "Ozon" not in caption
     assert "erid" not in caption and "Реклама" not in caption
 
 
-def test_cozy_caption_without_old_price_and_with_bare_promo() -> None:
+def test_cozy_caption_without_old_price_or_old_lte_new_and_bare_promo() -> None:
     caption = build_cozy_caption(
         {
             "old_price": None,
-            "price": "1 290 ₽",
-            "wb_price": 1650,
+            "price": "19 576 ₽",
+            "wb_price": 16500,
             "promo_code": "NOV500",
         },
         CC_URL,
         show_erid=False,
     )
-    lines = strip_html_tags(caption).splitlines()
-    assert lines == [
-        "1290",
+    assert caption.splitlines() == [
+        "<b>19\u00a0576\u00a0₽</b>",
         CC_URL,
         "",
-        "NOV500",
+        "<code>NOV500</code>",
     ]
     assert "Промокод" not in caption
-    assert "<code>NOV500</code>" in caption
-    assert "₽" not in caption and "WB" not in caption
+    assert "WB" not in caption
+
+    caption_same = build_cozy_caption({"old_price": 15000, "price": 19576}, CC_URL, show_erid=False)
+    assert caption_same.splitlines()[0] == "<b>19\u00a0576\u00a0₽</b>"
+    assert "<s>" not in caption_same
 
 
 def test_cozy_caption_respects_show_erid_true_and_monetization_guard() -> None:
@@ -65,7 +69,7 @@ def test_cozy_caption_respects_show_erid_true_and_monetization_guard() -> None:
         ad_label_no_erid="Реклама. ООО «Яндекс Маркет», ИНН 9704254424.",
         show_erid=True,
     )
-    assert caption.startswith("990\n")
+    assert caption.startswith("<b>990\u00a0₽</b>\n")
     assert "erid: ERID42" in caption
     post = {
         "original_url": "https://market.yandex.ru/product--x/123",
