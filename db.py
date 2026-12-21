@@ -176,6 +176,20 @@ class Database:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS video_uploads (
+                    date_key TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    external_id TEXT DEFAULT '',
+                    external_url TEXT DEFAULT '',
+                    error_text TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (date_key, platform)
+                )
+                """
+            )
             conn.commit()
 
     def find_duplicates(self, normalized_key: str) -> list[dict[str, Any]]:
@@ -476,6 +490,52 @@ class Database:
     def mark_ny_video_sent(self, date_str: str) -> None:
         """Фиксирует в БД факт отправки ежедневного новогоднего ролика за дату YYYY-MM-DD."""
         self.set_setting(f"ny_video_sent:{date_str}", utc_now_iso())
+
+    def get_video_upload(self, date_key: str, platform: str) -> dict[str, Any] | None:
+        """Возвращает запись о кросспостинге ролика за дату на площадку (youtube / vk_clips)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT date_key, platform, status, external_id, external_url, error_text, updated_at
+                FROM video_uploads
+                WHERE date_key = ? AND platform = ?
+                """,
+                (date_key, platform),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def has_video_uploaded(self, date_key: str, platform: str) -> bool:
+        """Возвращает True, если ролик за date_key уже успешно загружен на platform."""
+        rec = self.get_video_upload(date_key, platform)
+        return bool(rec and rec.get("status") == "uploaded")
+
+    def record_video_upload(
+        self,
+        date_key: str,
+        platform: str,
+        status: str,
+        *,
+        external_id: str = "",
+        external_url: str = "",
+        error_text: str = "",
+    ) -> None:
+        """Сохраняет результат загрузки ежедневного MP4 в таблицу video_uploads."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO video_uploads (date_key, platform, status, external_id, external_url, error_text, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date_key, platform) DO UPDATE SET
+                    status = excluded.status,
+                    external_id = COALESCE(NULLIF(excluded.external_id, ''), video_uploads.external_id),
+                    external_url = COALESCE(NULLIF(excluded.external_url, ''), video_uploads.external_url),
+                    error_text = excluded.error_text,
+                    updated_at = excluded.updated_at
+                """,
+                (date_key, platform, status, external_id, external_url, error_text, now),
+            )
+            conn.commit()
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self._connect() as conn:

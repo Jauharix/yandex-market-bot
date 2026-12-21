@@ -88,6 +88,11 @@ class Config:
     direct_image_download: bool = True
     yandex_region_id: int = 213
     ny_video_audio_file: str = ""
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_refresh_token: str = ""
+    vk_clips_token: str = ""
+    vk_group_id: str = ""
 
     @property
     def resolved_llm_model(self) -> str:
@@ -247,4 +252,9 @@ def load_config() -> Config:
         auto_search_interval_minutes=_env_int("AUTO_SEARCH_INTERVAL_MINUTES", 120, 5),
         direct_image_download=_env_bool("DIRECT_IMAGE_DOWNLOAD", True),
         ny_video_audio_file=_env("NY_VIDEO_AUDIO_FILE"),
+        youtube_client_id=_env("YOUTUBE_CLIENT_ID"),
+        youtube_client_secret=_env("YOUTUBE_CLIENT_SECRET"),
+        youtube_refresh_token=_env("YOUTUBE_REFRESH_TOKEN"),
+        vk_clips_token=_env("VK_CLIPS_TOKEN"),
+        vk_group_id=_env("VK_GROUP_ID"),
     )

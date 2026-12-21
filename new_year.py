@@ -27,6 +27,8 @@ from db import Database
 from deal_finder import DealCandidate, find_best_deals
 from market_research import PRICE_CHECK_VERIFIED
 from publishing import publish_post
+from vk_clips_uploader import upload_vk_clip
+from youtube_uploader import upload_youtube_short
 
 logger = logging.getLogger("yanmarket_bot.new_year")
 
@@ -979,6 +981,82 @@ def _run_ffmpeg_sync(cmd: list[str]) -> None:
         raise RuntimeError(f"ffmpeg exited with {proc.returncode}: {proc.stderr[-600:]}")
 
 
+async def crosspost_daily_ny_video(
+    video_path: Path,
+    date_key: str,
+    db: Database,
+    config: Config,
+    *,
+    title: str = "",
+    dry_run: bool = False,
+    yt_upload_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    vk_upload_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Изолированный кросспостинг MP4 в YouTube Shorts и VK Клипы с записью ID в SQLite."""
+    results: dict[str, dict[str, Any]] = {}
+    channel_mention = config.channel_id or "@lovec_ym"
+    video_title = title or f"{NY_VIDEO_HEADER} ({date_key})"
+
+    # 1. YouTube Shorts
+    if not dry_run and db.has_video_uploaded(date_key, "youtube"):
+        results["youtube"] = {"status": "duplicate", "platform": "youtube"}
+    else:
+        try:
+            yt_fn = yt_upload_fn or upload_youtube_short
+            yt_res = await yt_fn(
+                video_path,
+                title=video_title,
+                channel_mention=channel_mention,
+                client_id=getattr(config, "youtube_client_id", ""),
+                client_secret=getattr(config, "youtube_client_secret", ""),
+                refresh_token=getattr(config, "youtube_refresh_token", ""),
+                dry_run=dry_run,
+            )
+            results["youtube"] = yt_res
+            if yt_res.get("status") == "uploaded":
+                db.record_video_upload(
+                    date_key,
+                    "youtube",
+                    "uploaded",
+                    external_id=str(yt_res.get("id") or ""),
+                    external_url=str(yt_res.get("url") or ""),
+                )
+        except Exception as exc:  # noqa: BLE001 — ошибка YouTube не ломает VK и бота
+            logger.warning("Ошибка загрузки ролика %s в YouTube Shorts: %s", date_key, exc)
+            db.record_video_upload(date_key, "youtube", "failed", error_text=str(exc)[:500])
+            results["youtube"] = {"status": "failed", "platform": "youtube", "error": str(exc)}
+
+    # 2. VK Клипы
+    if not dry_run and db.has_video_uploaded(date_key, "vk_clips"):
+        results["vk_clips"] = {"status": "duplicate", "platform": "vk_clips"}
+    else:
+        try:
+            vk_fn = vk_upload_fn or upload_vk_clip
+            vk_res = await vk_fn(
+                video_path,
+                title=video_title,
+                channel_mention=channel_mention,
+                token=getattr(config, "vk_clips_token", ""),
+                group_id=getattr(config, "vk_group_id", ""),
+                dry_run=dry_run,
+            )
+            results["vk_clips"] = vk_res
+            if vk_res.get("status") == "uploaded":
+                db.record_video_upload(
+                    date_key,
+                    "vk_clips",
+                    "uploaded",
+                    external_id=str(vk_res.get("id") or ""),
+                    external_url=str(vk_res.get("url") or ""),
+                )
+        except Exception as exc:  # noqa: BLE001 — ошибка VK не ломает YouTube и бота
+            logger.warning("Ошибка загрузки ролика %s в VK Клипы: %s", date_key, exc)
+            db.record_video_upload(date_key, "vk_clips", "failed", error_text=str(exc)[:500])
+            results["vk_clips"] = {"status": "failed", "platform": "vk_clips", "error": str(exc)}
+
+    return results
+
+
 async def run_daily_ny_video_job(
     bot: Any,
     db: Database,
@@ -1066,6 +1144,16 @@ async def run_daily_ny_video_job(
                 )
                 db.mark_ny_video_sent(date_key)
                 logger.info("Новогодний ролик за %s отправлен админу (попытка %s)", date_key, attempt)
+                try:
+                    await crosspost_daily_ny_video(
+                        output_path,
+                        date_key,
+                        db,
+                        config,
+                        title=f"{NY_VIDEO_HEADER} ({date_key})",
+                    )
+                except Exception as xp_exc:  # noqa: BLE001
+                    logger.warning("Ошибка кросспостинга ролика за %s: %s", date_key, xp_exc)
                 return True
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
