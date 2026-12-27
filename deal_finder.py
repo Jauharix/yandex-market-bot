@@ -26,7 +26,14 @@ import httpx
 
 from config import Config
 from db import Database
-from market_research import _as_float, _get, best_offer
+from market_research import (
+    PRICE_SOURCE_FAILED,
+    PRICE_SOURCE_NO_OFFERS,
+    _as_float,
+    _get,
+    best_offer,
+    classify_compare_response,
+)
 from scraper import (
     canonical_yandex_image_key,
     dedupe_image_urls,
@@ -86,6 +93,7 @@ class DealCandidate:
     potential_discount: str = ""
     price_history_ok: bool = True
     price_history_note: str = ""
+    price_source_status: str = ""
     category: str = ""
     query: str = ""
 
@@ -322,18 +330,37 @@ CONSTRUCTION_STOP_RE = re.compile(
     r"("
     r"лазерн\w*\s+уровен|нивелир|перфоратор|болгарк|ушм\b|сварочн|штроборез|"
     r"бетономешалк|шуруповерт|шуруповёрт|отбойный\s+молоток|плиткорез|"
-    r"гайковерт|гайковёрт|бензопил|циркулярн\w*\s+пил|стройматериал"
+    r"гайковерт|гайковёрт|бензопил|циркулярн\w*\s+пил|стройматериал|"
+    r"электроинструмент|электропил|цепн\w*\s+пил|дрель\b|лобзик|рубанок|фрезер|реноватор|строительн\w*\s+фен|краскопульт"
+    r")",
+    re.IGNORECASE,
+)
+
+PC_AND_AUTO_STOP_RE = re.compile(
+    r"("
+    r"игров\w*\s+(?:мыш|клавиатур|гарнитур|коврик|кресл|компьютер|монитор)|"
+    r"механическ\w*\s+клавиатур|клавиатур\w*\s+(?:для\s+(?:пк|компьютер)|проводн|беспроводн|игров)|(?:^|[\s,;(])клавиатура\b|"
+    r"(?:^|[\s,;(])мыш[ьи]\b|компьютерн\w*\s+мыш|беспроводн\w*\s+мыш|проводн\w*\s+мыш|оптическ\w*\s+мыш|\bdpi\b|"
+    r"пк-?комплектующ|комплектующ\w*\s+для\s+пк|видеокарт|материнск\w*\s+плат|"
+    r"процессор\s+(?:intel|amd|ryzen|core|am4|am5|lga|для\s+пк)|оперативн\w*\s+памят|"
+    r"\bddr[345]\b|\bssd\b|\bhdd\b|\bnvme\b|жестк\w*\s+диск|жёстк\w*\s+диск|"
+    r"блок\s+питания\s+для\s+пк|кулер\s+для\s+процессор|корпус\s+для\s+пк|кронштейн\s+для\s+монитор|"
+    r"\bgpu\b|\bcpu\b|\brtx\s*\d|\bgtx\s*\d|radeon|geforce|геймпад|джойстик|"
+    r"автотовар|автозапчаст|автохими|автокосметик|видеорегистратор|антирадар|радар-?детектор|парктроник|"
+    r"тормозн\w*\s+колодк|моторн\w*\s+масл|антифриз|маслян\w*\s+фильтр|воздушн\w*\s+фильтр|"
+    r"свеч\w*\s+зажигания|аккумулятор\s+автомобил|автомобильн\w*\s+(?:аккумулятор|компрессор|пылесос|зарядн|держател|холодильник|видеорегистратор|инвертор|коврик|набор|ламп|щётк|щетк)|"
+    r"омывател\w*\s+стек|незамерзайк|домкрат|буксировочн|пуско-?зарядн|\bавтошин|\bшины\b|щётк\w*\s+стеклоочистител|щетк\w*\s+стеклоочистител"
     r")",
     re.IGNORECASE,
 )
 
 
 def is_blocked_consumer_product(title: str, category: str = "") -> bool:
-    """Возвращает True для строительного инструмента и стройматериалов (не для массовой/подарочной ленты)."""
+    """Возвращает True для строительного/электроинструмента, ПК-периферии/комплектующих и автотоваров."""
     text = f"{title or ''} {category or ''}".strip()
     if not text:
         return False
-    return CONSTRUCTION_STOP_RE.search(text) is not None
+    return CONSTRUCTION_STOP_RE.search(text) is not None or PC_AND_AUTO_STOP_RE.search(text) is not None
 
 
 def filter_candidate(
@@ -344,7 +371,9 @@ def filter_candidate(
 ) -> tuple[bool, str]:
     """Жёсткий фильтр «Двойная выгода»: качество для подписчика + подтверждённая награда владельца."""
     if is_blocked_consumer_product(candidate.title, candidate.category):
-        return False, "исключённая категория (строительный инструмент/стройматериалы)"
+        if CONSTRUCTION_STOP_RE.search(f"{candidate.title} {candidate.category}"):
+            return False, "исключённая категория (строительный инструмент/стройматериалы)"
+        return False, "исключённая категория (ПК-периферия/комплектующие/автотовары)"
     if candidate.stock_count is not None and candidate.stock_count <= 0:
         return False, "нет в наличии (stockAmount == 0)"
     if candidate.price < config.deal_min_price or candidate.price > config.deal_max_price:
@@ -772,13 +801,26 @@ async def enrich_with_competitors(
                 ),
                 timeout=config.price_check_timeout,
             )
+            cmp_status, ok_sources, failed_sources = classify_compare_response(raw_cmp)
+            candidate.price_source_status = cmp_status
+            if cmp_status == PRICE_SOURCE_FAILED:
+                logger.warning(
+                    "compare_prices(%s): отказ источника цен (offers=0, ok_sources=%d, failed=%d, sources_failed=%s)",
+                    short_query, len(ok_sources), len(failed_sources), ",".join(failed_sources) or "unknown",
+                )
+            elif cmp_status == PRICE_SOURCE_NO_OFFERS:
+                logger.info(
+                    "compare_prices(%s): предложений нет (ok_sources=%d, failed=0)",
+                    short_query, len(ok_sources),
+                )
             offers = list(_get(raw_cmp, "offers", []) or [])
             wb = best_offer(offers, "wildberries")
             wb_p = _as_float(_get(wb, "price_rub")) if wb else None
             if wb_p:
                 candidate.wb_price = wb_p
         except Exception as exc:  # noqa: BLE001 — тихий фолбэк при 403/блокировке WB
-            logger.debug("Сравнение WB для '%s' пропущено (тихий фолбэк): %s", short_query, exc)
+            candidate.price_source_status = PRICE_SOURCE_FAILED
+            logger.warning("compare_prices(%s): отказ источника цен (%s): %s", short_query, type(exc).__name__, exc)
 
     if history_fn is None:
         try:
@@ -832,12 +874,29 @@ async def find_best_deals(
     with _yandex_search_session(region_id=region_id, html_sink=captured_html):
         for cat_name, query in pairs:
             start_idx = len(captured_html)
-            items = await search_yandex_deals(
-                query,
-                config,
-                category=cat_name,
-                search_fn=search_fn,
-            )
+            from deal_guard import retry_with_backoff
+
+            async def _do_search(q: str = query, c: str = cat_name) -> list[DealCandidate]:
+                return await search_yandex_deals(
+                    q,
+                    config,
+                    category=c,
+                    search_fn=search_fn,
+                )
+
+            try:
+                items = await retry_with_backoff(
+                    _do_search,
+                    attempts=3 if search_fn is None else 1,
+                    base_delay=0.8,
+                    jitter=0.25,
+                    label=f"yandex_search:{query[:24]}",
+                    db=db if search_fn is None else None,
+                    health_key="parser",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("yandex_search(%s) failed after retries: %s", query, type(exc).__name__)
+                items = []
             if len(captured_html) > start_idx:
                 _apply_html_extras(items, captured_html[start_idx:])
             query_candidates: list[DealCandidate] = []

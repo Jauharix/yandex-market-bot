@@ -41,10 +41,10 @@ def attach_partner_link(text: str, url: str) -> str:
     lines = body.split("\n")
     for index, line in enumerate(lines):
         if line.strip() == "Яндекс Маркет":  # только строка-заглушка, не заголовок карточки
-            lines[index] = f'<a href="{safe}">Смотреть на Яндекс Маркете →</a>'
+            lines[index] = f'👉 <a href="{safe}">Посмотреть на Яндекс Маркете</a>'
             return "\n".join(lines)
         if line.strip() == "Ссылка появится здесь":
-            lines[index] = safe
+            lines[index] = f'👉 <a href="{safe}">Посмотреть на Яндекс Маркете</a>'
             return "\n".join(lines)
     if "<a href=" in body or safe in body or url.strip() in body:
         return body
@@ -84,11 +84,10 @@ def build_cozy_caption(
     """Компактный HTML-caption поста для канала (@lovec_ym).
 
     Формат:
-      1) "<s>34 692 ₽</s> → <b>19 576 ₽</b> (−44%)" (если есть старая цена > новой),
-         иначе "<b>19 576 ₽</b>"
-      2) "{REF_URL}" (чистая ссылка https://market.yandex.ru/cc/...)
+      1) "Цена сейчас: <tg-spoiler>...</tg-spoiler>"
+      2) '👉 <a href="URL">Посмотреть на Яндекс Маркете</a>'
       3) Опционально: пустая строка + только код промокода (например "NOV500"), без слова "Промокод:"
-      4) Опционально (только при show_erid=True): маркировка erid
+      Без текстовых строк «Реклама / ИНН / erid» в теле поста.
     """
     new_price = _parse_int_price(product_info.get("price"))
     old_price = _parse_int_price(product_info.get("old_price"))
@@ -98,27 +97,31 @@ def build_cozy_caption(
         old_str = _format_rub(old_price)
         new_str = _format_rub(new_price)
         if discount_pct > 0:
-            lines = [f"<s>{old_str}</s> → <b>{new_str}</b> (−{discount_pct}%)"]
+            spoiler_text = f"{new_str} (было {old_str}, −{discount_pct}%)"
         else:
-            lines = [f"<s>{old_str}</s> → <b>{new_str}</b>"]
+            spoiler_text = f"{new_str} (было {old_str})"
+        lines = [f"Цена сейчас: <tg-spoiler>{spoiler_text}</tg-spoiler>"]
     elif new_price is not None:
-        lines = [f"<b>{_format_rub(new_price)}</b>"]
+        lines = [f"Цена сейчас: <tg-spoiler>{_format_rub(new_price)}</tg-spoiler>"]
     else:
         raw_price = re.sub(r"\s*₽\s*", "", str(product_info.get("price") or "").strip())
-        lines = [f"<b>{html.escape(raw_price)}\u00a0₽</b>"] if raw_price else ["Цена в карточке"]
+        lines = (
+            [f"Цена сейчас: <tg-spoiler>{html.escape(raw_price)}\u00a0₽</tg-spoiler>"]
+            if raw_price
+            else ["Цена сейчас: <tg-spoiler>в карточке</tg-spoiler>"]
+        )
 
     clean_url = (affiliate_url or "").strip()
-    lines.append(html.escape(clean_url, quote=True) if clean_url else "Ссылка появится здесь")
+    if clean_url:
+        safe_url = html.escape(clean_url, quote=True)
+        lines.append(f'👉 <a href="{safe_url}">Посмотреть на Яндекс Маркете</a>')
+    else:
+        lines.append("Ссылка появится здесь")
 
     promo = str(product_info.get("promo_code") or "").strip()
     if promo:
         lines.append("")
         lines.append(f"<code>{html.escape(promo)}</code>")
-
-    if show_erid:
-        label = build_ad_label(erid, ad_label_template, ad_label_no_erid)
-        if label:
-            lines.append(f"<i>{html.escape(label)}</i>")
 
     return "\n".join(lines)
 

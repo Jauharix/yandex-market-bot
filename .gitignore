@@ -11,6 +11,10 @@ __pycache__/
 *.session
 *.log
 data/
+tmp/
+*.mp4
+*.mov
+*.webm
 # Клон open-source репозитория для аудита (не коммитим третьи исходники)
 vendor/
 *.db

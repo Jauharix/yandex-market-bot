@@ -23,6 +23,11 @@ PRICE_SOURCES: tuple[str, ...] = ("wildberries", "ozon", "yandex_market")
 PRICE_CHECK_VERIFIED = "verified"
 PRICE_CHECK_BLOCKED = "blocked_no_price_check"
 
+PRICE_SOURCE_OK = "ok"
+PRICE_SOURCE_FAILED = "source_failed"
+PRICE_SOURCE_NO_OFFERS = "no_offers"
+PRICE_SOURCE_NO_DISCOUNT = "no_discount"
+
 CompareFn = Callable[..., Awaitable[Any]]
 VerifyFn = Callable[..., Awaitable[Any]]
 
@@ -33,6 +38,7 @@ class PriceCheck:
     complete: bool = False
     sources_ok: list[str] = field(default_factory=list)
     outcomes: dict[str, str] = field(default_factory=dict)
+    source_status: str = PRICE_SOURCE_OK
     ym_price: float | None = None
     wb_price: float | None = None
     ozon_price: float | None = None
@@ -113,15 +119,47 @@ def best_offer(offers: list[Any], source: str) -> Any | None:
     return min(candidates, key=lambda pair: pair[0])[1]
 
 
+def classify_compare_response(result: Any) -> tuple[str, list[str], list[str]]:
+    """Классифицирует ответ compare_prices: отказ источника vs отсутствие офферов vs успех.
+
+    Возвращает (status, ok_sources, failed_sources).
+    """
+    offers = list(_get(result, "offers", []) or [])
+    raw_outcomes = list(_get(result, "source_outcomes", []) or [])
+    ok_sources = [str(s) for s in (_get(result, "sources_ok", []) or [])]
+    if not ok_sources and raw_outcomes:
+        ok_sources = [
+            str(_get(o, "source", ""))
+            for o in raw_outcomes
+            if str(_get(o, "status", "")).lower() == "ok" and _get(o, "source")
+        ]
+    failed_sources = [
+        str(_get(o, "source", ""))
+        for o in raw_outcomes
+        if str(_get(o, "status", "")).lower() not in ("ok", "") and _get(o, "source")
+    ]
+    complete = bool(_get(result, "complete", False))
+
+    if not ok_sources and (failed_sources or (not complete and not offers)):
+        return PRICE_SOURCE_FAILED, ok_sources, failed_sources
+    if ok_sources and not offers:
+        return PRICE_SOURCE_NO_OFFERS, ok_sources, failed_sources
+    if failed_sources and not offers:
+        return PRICE_SOURCE_FAILED, ok_sources, failed_sources
+    return PRICE_SOURCE_OK, ok_sources, failed_sources
+
+
 def parse_comparison(result: Any, query: str) -> PriceCheck:
     """Разбирает CompareResponse (pydantic-модель или dict) без выдумывания данных."""
     offers = list(_get(result, "offers", []) or [])
     outcomes = {str(_get(o, "source", "")): str(_get(o, "status", "")) for o in (_get(result, "source_outcomes", []) or [])}
+    source_status, ok_sources, _ = classify_compare_response(result)
     check = PriceCheck(
         query=query,
         complete=bool(_get(result, "complete", False)),
-        sources_ok=[str(s) for s in (_get(result, "sources_ok", []) or [])],
+        sources_ok=ok_sources,
         outcomes=outcomes,
+        source_status=source_status,
     )
     ym = best_offer(offers, "yandex_market")
     wb = best_offer(offers, "wildberries")
@@ -149,12 +187,18 @@ def parse_comparison(result: Any, query: str) -> PriceCheck:
 def evaluate(check: PriceCheck, config: Config) -> tuple[bool, str]:
     """Решение «публиковать ли»: полное сравнение, выгода, рейтинг и отзывы."""
     missing = [s for s in PRICE_SOURCES if check.outcomes.get(s) not in ("ok", "") or s not in check.sources_ok]
-    if not check.complete or missing:
+    if check.source_status == PRICE_SOURCE_FAILED:
+        failed = ", ".join(missing) or "все источники"
+        result = False, f"отказ источника цен ({failed}): сбой парсера (offers=0, ok_sources=0)"
+    elif check.source_status == PRICE_SOURCE_NO_OFFERS:
+        result = False, "нет предложений и скидок по запросу (источники ответили ok)"
+    elif not check.complete or missing:
         failed = ", ".join(missing) or "часть площадок"
         result = False, f"сравнение цен неполное: нет ответа от {failed} (данные частичные, выгода не доказана)"
     elif check.ym_price is None or check.wb_price is None or check.ozon_price is None:
         result = False, "нет обычной цены по одной из площадок (ЯМ/WB/Ozon)"
     elif check.discount_pct < config.min_real_discount_pct:
+        check.source_status = PRICE_SOURCE_NO_DISCOUNT
         result = False, f"выгода {check.discount_pct:.1f}% меньше порога {config.min_real_discount_pct:.0f}%"
     elif check.rating is None or check.rating < config.min_rating:
         result = False, "нет рейтинга или он ниже MIN_RATING"
@@ -222,10 +266,19 @@ async def compare_candidate(
             timeout=config.price_check_timeout,
         )
     except Exception as exc:  # noqa: BLE001 — сетевой/transport_down не должен ронять воронку
-        logger.warning("compare_prices(%s) недоступен: %s", query, exc)
-        return PriceCheck(query=query, reason=f"ошибка compare_prices: {str(exc)[:180]}")
+        logger.warning("compare_prices(%s) отказ источника цен: %s", query, exc)
+        return PriceCheck(
+            query=query,
+            source_status=PRICE_SOURCE_FAILED,
+            reason=f"отказ источника цен (ошибка compare_prices): {str(exc)[:180]}",
+        )
 
     check = parse_comparison(raw, query)
+    if check.source_status == PRICE_SOURCE_FAILED:
+        logger.warning(
+            "compare_prices(%s): отказ источника цен (ok_sources=%s, outcomes=%s)",
+            query, len(check.sources_ok), check.outcomes,
+        )
     if check.ym_price and check.product_id and verify_fn is not None:
         try:
             verified = await asyncio.wait_for(

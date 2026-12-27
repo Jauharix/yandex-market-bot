@@ -71,11 +71,12 @@ def test_new_year_period_dates_msk() -> None:
     assert is_new_year_period(datetime(2026, 12, 20, 23, 59, tzinfo=MSK)) is False
     assert is_new_year_period(datetime(2026, 12, 21, 0, 0, tzinfo=MSK)) is True
     assert is_new_year_period(datetime(2026, 12, 25, 15, 0, tzinfo=MSK)) is True
-    assert is_new_year_period(datetime(2026, 12, 30, 23, 59, tzinfo=MSK)) is True
+    assert is_new_year_period(datetime(2026, 12, 29, 23, 59, tzinfo=MSK)) is True
+    assert is_new_year_period(datetime(2026, 12, 30, 0, 0, tzinfo=MSK)) is False
     assert is_new_year_period(datetime(2026, 12, 31, 0, 0, tzinfo=MSK)) is False
     assert is_new_year_period(datetime(2027, 1, 1, 12, 0, tzinfo=MSK)) is False
-    # Проверка конвертации из UTC: 2026-12-30 21:00 UTC == 2026-12-31 00:00 MSK -> уже отключено
-    assert is_new_year_period(datetime(2026, 12, 30, 21, 0, tzinfo=timezone.utc), "Europe/Moscow") is False
+    # Проверка конвертации из UTC: 2026-12-29 21:00 UTC == 2026-12-30 00:00 MSK -> уже отключено
+    assert is_new_year_period(datetime(2026, 12, 29, 21, 0, tzinfo=timezone.utc), "Europe/Moscow") is False
 
 
 async def test_regular_auto_cycle_yields_during_ny_and_resumes_on_dec_31(db, fake_bot, monkeypatch) -> None:
@@ -119,11 +120,11 @@ async def test_ny_slot_price_thresholds_dedup_cc_and_daily_limit(db, fake_bot, t
         deal_min_price=300,
     )
     slot1, slot2, slot3 = NEW_YEAR_SLOTS
-    assert (slot1.max_price, slot2.max_price, slot3.max_price) == (1000, 3000, 5000)
+    assert (slot1.max_price, slot2.max_price, slot3.max_price) == (1800, 2800, 3500)
 
-    # Порог слота 1 (до 1000 ₽): товар за 1500 ₽ должен отфильтроваться, а за 890 ₽ пройти
+    # Порог слота 1 (до 1800 ₽): товар за 2500 ₽ должен отфильтроваться, а за 890 ₽ пройти
     deals_batch = [
-        _make_deal(product_id="too_expensive", title="Дорогой подарок", price=1500.0),
+        _make_deal(product_id="too_expensive", title="Дорогой подарок", price=2500.0),
         _make_deal(product_id="no_cc", title="Без cc ссылки", price=790.0, affiliate_url="https://market.yandex.ru/product/2"),
         _make_deal(product_id="ok_1", title="Кружка 890", price=890.0),
     ]
@@ -319,6 +320,11 @@ def test_gift_blacklist_and_priority_slots() -> None:
 
     cfg = make_config(min_rating=4.0, min_reviews=10, min_discount_pct=15.0, max_discount_pct=70.0)
     for bad in (
+        "Игровая мышь Vitumi VCAMO08, беспроводная, 70 г, PAW-3311, 12000 DPI, с базой, белая",
+        "Defender Игровая клавиатура механическая для компьютера Apex",
+        "Игровая мышь беспроводная Logitech",
+        "Видеокарта RTX 4060 для ПК",
+        "SSD накопитель NVMe 1 ТБ",
         "Лазерный нивелир HORDER LSK-4D, 16 линий",
         "Лазерный уровень 360 градусов",
         "Перфоратор электрический Bosch GBH",
@@ -326,14 +332,22 @@ def test_gift_blacklist_and_priority_slots() -> None:
         "Сварочный аппарат инверторный",
         "Штроборез строительный",
         "Бетономешалка 140 литров",
+        "Дрель ударная электрическая 850 Вт",
         "Смеситель для кухни с гибким изливом",
         "Моторное масло Shell Helix 5W-40",
+        "Видеорегистратор автомобильный Full HD",
+        "Автомобильный компрессор для шин",
         "Корм для кошек сухой 2 кг",
         "Стиральный порошок автомат 6 кг",
     ):
         assert is_gift_suitable(bad) is False, f"Должен отсеяться: {bad}"
 
-    for tool in (
+    for blocked in (
+        "Игровая мышь Vitumi VCAMO08, беспроводная, 70 г, PAW-3311, 12000 DPI, с базой, белая",
+        "Defender Игровая клавиатура механическая для компьютера Apex",
+        "Видеокарта RTX 4060 для ПК",
+        "Моторное масло Shell Helix 5W-40",
+        "Видеорегистратор автомобильный Full HD",
         "Лазерный нивелир HORDER LSK-4D, 16 линий",
         "Лазерный уровень 360 градусов",
         "Перфоратор электрический Bosch GBH",
@@ -341,30 +355,33 @@ def test_gift_blacklist_and_priority_slots() -> None:
         "Сварочный аппарат инверторный",
         "Штроборез строительный",
         "Бетономешалка 140 литров",
+        "Дрель ударная электрическая 850 Вт",
     ):
-        assert is_blocked_consumer_product(tool) is True, f"Должен блокироваться в filter_candidate: {tool}"
-        ok, reason = filter_candidate(_make_deal(product_id="t", title=tool, price=3500.0), cfg, require_reward=False)
-        assert ok is False and "строительн" in reason.lower()
+        assert is_blocked_consumer_product(blocked) is True, f"Должен блокироваться в filter_candidate: {blocked}"
+        ok, reason = filter_candidate(_make_deal(product_id="t", title=blocked, price=2500.0), cfg, require_reward=False)
+        assert ok is False and "исключённая категория" in reason.lower()
 
     for good in (
-        "Беспроводные наушники TWS Xiaomi",
-        "Умная колонка Яндекс Станция Лайт с Алисой",
+        "Подарочный набор косметики для ухода за кожей",
+        "Новогодний подарочный бокс для женщин",
         "Фен для волос мощный с ионизацией",
-        "Кофеварка капельная Polaris",
-        "Настольная игра для компании",
-        "Игровая мышь беспроводная Logitech",
-        "Подарочный набор косметики",
+        "Аромасвеча подарочная для дома в банке",
+        "Плед уютный мягкий 200x220",
+        "Набор бокалов для шампанского подарочный",
+        "Заварочный чайник стеклянный 900 мл",
+        "Термокружка подарочная 400 мл",
     ):
         assert is_gift_suitable(good) is True, f"Должен пройти: {good}"
         assert is_blocked_consumer_product(good) is False
 
     all_queries = " ".join(q for slot in NEW_YEAR_SLOTS for q in slot.queries).lower()
-    assert "нивелир" not in all_queries
-    assert "перфоратор" not in all_queries
-    assert "алиса" in all_queries
-    assert "наушники" in all_queries
-    assert "кофеварка" in all_queries
-    assert "настольная игра" in all_queries
+    for banned_q in ("нивелир", "перфоратор", "мыш", "клавиатур", "гейминг", "игров", "авто"):
+        assert banned_q not in all_queries, f"Запрещённый запрос '{banned_q}' остался в NEW_YEAR_SLOTS"
+    assert "косметик" in all_queries
+    assert "фен" in all_queries
+    assert "посуд" in all_queries or "бокал" in all_queries or "круж" in all_queries
+    assert "плед" in all_queries or "свеча" in all_queries
+    assert all(700 <= slot.max_price <= 3500 for slot in NEW_YEAR_SLOTS)
 
 
 async def test_ny_slot_filters_non_gifts_and_scores_rating(db, fake_bot, tmp_path: Path) -> None:
@@ -409,35 +426,38 @@ async def test_ny_slot_filters_non_gifts_and_scores_rating(db, fake_bot, tmp_pat
     plain_good = DealCandidate(
         product_id="plain_ok",
         normalized_key="ym:item:plain_ok",
-        title="Лампа декоративная настольная",
+        title="Подставка декоративная настольная",
         url="https://market.yandex.ru/product/plain_ok",
         affiliate_url="https://market.yandex.ru/cc/PLAIN",
         erid="ERID3",
-        price=3000.0,
+        price=2500.0,
         discount_pct=30.0,
-        rating=4.6,
+        rating=4.7,
         reviews_count=40,
         reward_rub=150.0,
         reward_pct=5.0,
     )
-    alice_hit = DealCandidate(
-        product_id="alice_ok",
-        normalized_key="ym:item:alice_ok",
-        title="Яндекс Станция Лайт с Алисой",
-        url="https://market.yandex.ru/product/alice_ok",
-        affiliate_url="https://market.yandex.ru/cc/ALICE",
+    gift_hit = DealCandidate(
+        product_id="gift_ok",
+        normalized_key="ym:item:gift_ok",
+        title="Новогодний подарочный набор косметики для ухода",
+        url="https://market.yandex.ru/product/gift_ok",
+        affiliate_url="https://market.yandex.ru/cc/GIFT",
         erid="ERID4",
-        price=3990.0,
+        price=2990.0,
         discount_pct=32.0,
         rating=4.9,
         reviews_count=1200,
         reward_rub=280.0,
         reward_pct=7.0,
     )
-    assert score_ny_gift(alice_hit) > score_ny_gift(plain_good)
+    assert score_ny_gift(gift_hit) > score_ny_gift(plain_good)
 
     async def fake_deals(slot_cfg, _db, limit=1, queries=None):
-        return [level, low_rating, low_reviews, plain_good, alice_hit]
+        assert slot_cfg.min_rating >= 4.7
+        assert slot_cfg.deal_min_price >= 700
+        assert slot_cfg.deal_max_price <= 3500
+        return [level, low_rating, low_reviews, plain_good, gift_hit]
 
     async def fake_build(db_arg, cfg_arg, aff_arg, info, **kwargs):
         pid = db_arg.create_post(
@@ -472,7 +492,7 @@ async def test_ny_slot_filters_non_gifts_and_scores_rating(db, fake_bot, tmp_pat
         send_content_fn=fake_sender,
     )
     assert len(created) == 1
-    assert db.get_post(created[0])["title"] == "Яндекс Станция Лайт с Алисой"
+    assert db.get_post(created[0])["title"] == "Новогодний подарочный набор косметики для ухода"
 
 
 def _write_test_wav(path: Path, duration_sec: float = 2.0, sample_rate: int = 44100) -> None:
@@ -489,47 +509,86 @@ def _write_test_wav(path: Path, duration_sec: float = 2.0, sample_rate: int = 44
 
 
 def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path, monkeypatch) -> None:
+    from new_year import (
+        _load_pil_font,
+        build_dynamic_video_title,
+        find_unsupported_glyphs,
+        resolve_item_metrics,
+    )
+
     monkeypatch.delenv("NY_VIDEO_AUDIO_FILE", raising=False)
     imgs: list[Path] = []
-    # Не-квадратные цветные фото: проверяем, что cover-кроп 780x960 не оставляет белых полей
+    # Не-квадратные цветные фото: проверяем, что cover-кроп 780x800 не оставляет белых полей
     for idx, color in enumerate(((210, 60, 60), (60, 160, 90), (60, 110, 210))):
         p = tmp_path / f"img_{idx}.png"
         Image.new("RGB", (800, 500), color=color).save(p)
         imgs.append(p)
 
-    # 1. По умолчанию: без синтетического aevalsrc-гула (для наложения звука в Shorts/VK Clips)
+    # Проверяем безопасное извлечение метрик (без 0 ₽, None, −0%)
+    m_full = resolve_item_metrics({"price": "1926", "verified_discount_pct": 69.4, "rating": "4.8"})
+    assert m_full["price"] == 1926
+    assert m_full["discount_pct"] == 69
+    assert m_full["old_price"] > 1926
+    assert m_full["rating"] == 4.8
+
+    m_empty = resolve_item_metrics({"price": "0", "verified_discount_pct": 0, "rating": ""})
+    assert m_empty == {"price": None, "old_price": None, "discount_pct": None, "rating": None}
+
+    # Проверяем отсутствие неподдерживаемых глифов в Roboto
+    for fnt in (_load_pil_font(48, black=True), _load_pil_font(36, bold=True)):
+        sample = "Скидки до −72% сегодня на Маркете · 1 926 ₽ 4.8 / 5 В ОПИСАНИИ КАНАЛА Ловец Скидок @lovec_ym"
+        assert find_unsupported_glyphs(fnt, sample) == []
+
+    # Динамические заголовки в обоих режимах
+    assert "−72%" in build_dynamic_video_title(items_count=5, max_discount=72, max_price=3500, is_new_year=False)
+    assert "Топ-5 подарков" in build_dynamic_video_title(items_count=5, max_discount=72, max_price=3500, is_new_year=True)
+    assert "до 2 500 ₽" in build_dynamic_video_title(items_count=4, max_discount=10, max_price=2500, is_new_year=False)
+
+    # 1. По умолчанию: без синтетического aevalsrc-гула (включая товар без old_price/rating/discount)
     out_mp4 = tmp_path / "out_silent.mp4"
     cmd = build_ffmpeg_slideshow_command(
         imgs,
-        ["990", "2490", "4990"],
+        ["801", "1629", "755"],
         out_mp4,
         work_dir=tmp_path,
         channel_mention="@lovec_ym",
         titles=[
-            "Термокружка подарочная из нержавеющей стали",
-            "Беспроводные наушники TWS с шумоподавлением",
-            "Яндекс Станция Лайт с Алисой, фиолетовая",
+            "Арт. 123456 Подарок чайный набор Ароматы зимы",
+            "Подарочный набор GAYA уходовая косметика 6 предметов",
+            "Кружка для чая Elan Gallery Гномики фарфор набор",
         ],
+        old_prices=[2567, 2956, None],
+        discounts=[69, 45, None],
+        ratings=[4.9, 4.7, None],
+        is_new_year=True,
     )
     joined = " ".join(cmd)
     assert cmd[0] == "ffmpeg"
     assert "zoompan=" in joined
-    assert "s=780x960" in joined
+    assert "s=780x800" in joined
     assert "xfade=transition=slideleft:duration=0.25" in joined
     assert "aevalsrc=" not in joined
     assert "-an" in cmd
+    assert (tmp_path / "slide_hook.png").is_file()
     assert (tmp_path / "slide_bg_0.png").is_file()
     assert (tmp_path / "slide_card_0.png").is_file()
     assert (tmp_path / "slide_overlay_0.png").is_file()
     assert (tmp_path / "slide_final_cta.png").is_file()
+    assert Image.open(tmp_path / "slide_hook.png").size == (1080, 1920)
     assert Image.open(tmp_path / "slide_bg_0.png").size == (1080, 1920)
     card_0 = Image.open(tmp_path / "slide_card_0.png").convert("RGB")
-    assert card_0.size == (780, 960)
-    # Без белых полос по бокам/сверху: края заполнены цветом фото (210, 60, 60)
-    assert card_0.getpixel((5, 480)) == (210, 60, 60)
-    assert card_0.getpixel((774, 480)) == (210, 60, 60)
+    assert card_0.size == (780, 800)
+    assert card_0.getpixel((5, 400)) == (210, 60, 60)
+    assert card_0.getpixel((774, 400)) == (210, 60, 60)
     assert card_0.getpixel((390, 5)) == (210, 60, 60)
     assert Image.open(tmp_path / "slide_final_cta.png").size == (1080, 1920)
+
+    # Проверяем, что в safe-zone снизу (y >= 1520) и справа (x >= 920) оверлей прозрачен
+    ov = Image.open(tmp_path / "slide_overlay_0.png").convert("RGBA")
+    assert ov.getpixel((500, 1600))[3] == 0
+    assert ov.getpixel((960, 1300))[3] == 0
+    # В левом верхнем углу карточки присутствует красный бейдж скидки (255, 59, 48)
+    assert ov.getpixel((120 + 28, 304 + 28))[:3] == (255, 59, 48)
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg не установлен на хосте; dry-run прогоняется в контейнере")
@@ -552,19 +611,24 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path, monkeypatch) -> No
         assert int(vstream["height"]) == 1920
         assert audio_streams == []
         duration = float(info["format"]["duration"])
-        assert 12.0 <= duration <= 15.0
+        assert 12.5 <= duration <= 16.5
 
-    # 2. Опциональный реальный аудиофайл: аккуратное подмешивание с volume и afade в AAC
+    # 2. Круглогодичный режим (is_new_year=False) + реальный аудиофайл AAC
     bg_wav = tmp_path / "bg_music.wav"
     _write_test_wav(bg_wav)
     out_audio_mp4 = tmp_path / "out_with_audio.mp4"
     cmd_audio = build_ffmpeg_slideshow_command(
         imgs,
-        ["990", "2490", "4990"],
+        ["990", "2490", "3490"],
         out_audio_mp4,
         work_dir=tmp_path,
         channel_mention="@lovec_ym",
+        old_prices=[None, None, None],
+        discounts=[None, None, None],
+        ratings=[None, None, None],
         audio_file=bg_wav,
+        header="Топ находок · Яндекс Маркет",
+        is_new_year=False,
     )
     joined_audio = " ".join(cmd_audio)
     assert "aevalsrc=" not in joined_audio
@@ -586,11 +650,26 @@ def test_build_ffmpeg_command_and_dry_run_mp4(tmp_path: Path, monkeypatch) -> No
         astream = next(s for s in info_a["streams"] if s["codec_type"] == "audio")
         assert astream["codec_name"] == "aac"
         duration_a = float(info_a["format"]["duration"])
-        assert 12.0 <= duration_a <= 15.0
+        assert 12.5 <= duration_a <= 16.5
 
 
 async def test_daily_ny_video_job_retry_dedup_and_cleanup(db, tmp_path: Path) -> None:
-    cfg = make_config(api_retry_attempts=2, api_retry_backoff=0.0, channel_id="@yanmarket_test")
+    outbox = tmp_path / "video_outbox"
+    outbox.mkdir(parents=True, exist_ok=True)
+    # Старый файл (старше 14 дней) должен удалиться при сохранении нового
+    stale = outbox / "lovec_ym_2026-11-01.mp4"
+    stale.write_bytes(b"OLD")
+    import os, time as _time
+    old_ts = _time.time() - 20 * 86400
+    os.utime(stale, (old_ts, old_ts))
+
+    cfg = make_config(
+        api_retry_attempts=2,
+        api_retry_backoff=0.0,
+        channel_id="@yanmarket_test",
+        daily_video_outbox_dir=str(outbox),
+        daily_video_retention_days=14,
+    )
     ny_time = datetime(2026, 12, 21, 20, 0, tzinfo=MSK)
     pub_iso = ny_time.replace(hour=12).astimezone(timezone.utc).isoformat(timespec="seconds")
 
@@ -617,10 +696,12 @@ async def test_daily_ny_video_job_retry_dedup_and_cleanup(db, tmp_path: Path) ->
         def __init__(self) -> None:
             self.attempts = 0
             self.sent_paths: list[Path] = []
+            self.captions: list[str] = []
 
         async def send_video(self, **kwargs: Any) -> SimpleNamespace:
             self.attempts += 1
             self.sent_paths.append(Path(kwargs["video"].path))
+            self.captions.append(str(kwargs.get("caption") or ""))
             if self.attempts == 1:
                 raise RuntimeError("temporary telegram timeout")
             return SimpleNamespace(message_id=999)
@@ -634,10 +715,38 @@ async def test_daily_ny_video_job_retry_dedup_and_cleanup(db, tmp_path: Path) ->
     assert ok is True
     assert bot.attempts == 2
     assert db.has_ny_video_sent("2026-12-21") is True
-    # Временный файл .mp4 удалён после отправки
-    assert all(not p.exists() for p in bot.sent_paths)
+    # Файл атомарно сохранён в video_outbox, старый удалён
+    saved = outbox / "lovec_ym_2026-12-21.mp4"
+    assert saved.is_file() and saved.read_bytes() == b"FAKE_MP4_DATA"
+    assert not stale.exists()
+    assert "🎄" in bot.captions[-1] and "Топ подарков" in bot.captions[-1]
 
     # Повторный запуск в тот же день не отправляет повторно
     ok_second = await run_daily_ny_video_job(bot, db, cfg, now_local=ny_time, render_fn=fake_render)
     assert ok_second is False
     assert bot.attempts == 2
+
+    # Круглогодичный режим: после 29.12.2026 (например 2027-01-05) ролик генерируется с нейтральной шапкой
+    post_ny = datetime(2027, 1, 5, 20, 0, tzinfo=MSK)
+    pub_post_ny = post_ny.replace(hour=12).astimezone(timezone.utc).isoformat(timespec="seconds")
+    for idx in range(3):
+        img = tmp_path / f"jan_{idx}.png"
+        Image.new("RGB", (400, 400), color=(90 + idx * 30, 120, 100)).save(img)
+        db.create_post(
+            {
+                "original_url": f"https://market.yandex.ru/product/jan_{idx}",
+                "normalized_key": f"ym:item:jan_{idx}",
+                "title": f"Плед уютный {idx}",
+                "price": str(1200 + idx * 500),
+                "photo_ref": str(img),
+                "status": "published",
+                "published_at": pub_post_ny,
+            }
+        )
+    ok_jan = await run_daily_ny_video_job(bot, db, cfg, now_local=post_ny, render_fn=fake_render)
+    assert ok_jan is True
+    assert (outbox / "lovec_ym_2027-01-05.mp4").is_file()
+    jan_cap = bot.captions[-1]
+    assert "🔥" in jan_cap
+    assert "Топ находок · Яндекс Маркет" in jan_cap
+    assert "подарков" not in jan_cap.lower()

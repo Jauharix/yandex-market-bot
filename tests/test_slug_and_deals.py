@@ -116,7 +116,7 @@ def test_filter_candidate_rejects_zero_stock_low_promise_huge_discount_and_cheap
     base = dict(
         product_id="1",
         normalized_key="ym:item:1",
-        title="Клавиатура",
+        title="Термокружка подарочная",
         price=2000.0,
         old_price=3000.0,
         discount_pct=33.3,
@@ -164,7 +164,7 @@ async def test_find_best_deals_max_one_per_query_and_skips_missing_cc(db) -> Non
                 "result": {
                     "link": {
                         "shortUrl": "https://market.yandex.ru/cc/GOOD1",
-                        "title": "Механическая клавиатура Keychron K2 Pro",
+                        "title": "Увлажнитель воздуха Xiaomi Smart Humidifier",
                         "productPhoto": "https://avatars.mds.yandex.net/api_main.jpg",
                     },
                     "price": 6000,
@@ -195,8 +195,8 @@ async def test_find_best_deals_max_one_per_query_and_skips_missing_cc(db) -> Non
                 },
                 {
                     "product_id": "200",
-                    "title": "Keychron K2",
-                    "brand": "Keychron",
+                    "title": "Увлажнитель Xiaomi",
+                    "brand": "Xiaomi",
                     "price_rub": 6000.0,
                     "price_old_rub": 10000.0,
                     "rating": 4.9,
@@ -232,7 +232,7 @@ async def test_find_best_deals_max_one_per_query_and_skips_missing_cc(db) -> Non
         cfg,
         db,
         limit=3,
-        queries=["механическая клавиатура"],
+        queries=["увлажнитель воздуха"],
         affiliate=affiliate,
         search_fn=fake_search,
         compare_fn=fake_compare,

@@ -91,8 +91,19 @@ class Config:
     youtube_client_id: str = ""
     youtube_client_secret: str = ""
     youtube_refresh_token: str = ""
+    youtube_channel_id: str = "UCZbzqvBgfGTYvTHkhVlv-oA"
     vk_clips_token: str = ""
     vk_group_id: str = ""
+    vk_clips_wallpost: int = 1
+    daily_video_enabled: bool = True
+    daily_video_outbox_dir: str = "/app/data/video_outbox"
+    daily_video_retention_days: int = 14
+    daily_video_slots: tuple[tuple[int, int], ...] = ((13, 0), (20, 0))
+    youtube_max_daily_uploads: int = 2
+    post_dedup_days: int = 14
+    adroi_track_digest_clicks: bool = False
+    adroi_public_base_url: str = "https://adroi.ezkit.ru"
+    adroi_api_url: str = "http://marketing_adroi:3000"
 
     @property
     def resolved_llm_model(self) -> str:
@@ -141,6 +152,25 @@ def _env_int_tuple(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
         except ValueError:
             continue
     return tuple(parsed) or default
+
+
+def _env_time_slots(name: str, default: str = "13:00,20:00") -> tuple[tuple[int, int], ...]:
+    raw = _env(name, default)
+    slots: list[tuple[int, int]] = []
+    for chunk in raw.split(","):
+        part = chunk.strip()
+        if ":" not in part:
+            continue
+        try:
+            hh_s, mm_s = part.split(":", 1)
+            hh, mm = int(hh_s.strip()), int(mm_s.strip())
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                pair = (hh, mm)
+                if pair not in slots:
+                    slots.append(pair)
+        except ValueError:
+            continue
+    return tuple(slots) or ((13, 0), (20, 0))
 
 
 def load_config() -> Config:
@@ -255,6 +285,17 @@ def load_config() -> Config:
         youtube_client_id=_env("YOUTUBE_CLIENT_ID"),
         youtube_client_secret=_env("YOUTUBE_CLIENT_SECRET"),
         youtube_refresh_token=_env("YOUTUBE_REFRESH_TOKEN"),
+        youtube_channel_id=_env("YOUTUBE_CHANNEL_ID", "UCZbzqvBgfGTYvTHkhVlv-oA"),
         vk_clips_token=_env("VK_CLIPS_TOKEN"),
         vk_group_id=_env("VK_GROUP_ID"),
+        vk_clips_wallpost=_env_int("VK_CLIPS_WALLPOST", 1, 0),
+        daily_video_enabled=_env_bool("DAILY_VIDEO_ENABLED", True),
+        daily_video_outbox_dir=_env("DAILY_VIDEO_OUTBOX_DIR", "/app/data/video_outbox"),
+        daily_video_retention_days=_env_int("DAILY_VIDEO_RETENTION_DAYS", 14, 1),
+        daily_video_slots=_env_time_slots("DAILY_VIDEO_SLOTS", "13:00,20:00"),
+        youtube_max_daily_uploads=_env_int("YOUTUBE_MAX_DAILY_UPLOADS", 2, 1),
+        post_dedup_days=_env_int("POST_DEDUP_DAYS", 14, 1),
+        adroi_track_digest_clicks=_env_bool("ADROI_TRACK_DIGEST_CLICKS", False),
+        adroi_public_base_url=_env("ADROI_PUBLIC_BASE_URL", "https://adroi.ezkit.ru").rstrip("/"),
+        adroi_api_url=_env("ADROI_API_URL", "http://marketing_adroi:3000").rstrip("/"),
     )

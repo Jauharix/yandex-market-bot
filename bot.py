@@ -23,6 +23,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -54,14 +55,19 @@ from market_research import (
     fetch_yandex_candidate,
     find_deals,
 )
+from adroi_organic import handle_chat_member_update, sync_organic_to_adroi
+from deal_guard import autonomous_watchdog_job, verify_deal_before_publish
 from new_year import (
     NEW_YEAR_SLOTS,
     NY_VIDEO_HOUR,
     NY_VIDEO_MINUTE,
     is_new_year_period,
+    retry_failed_video_uploads,
     run_daily_ny_video_job,
     run_new_year_slot,
 )
+from vk_clips_uploader import is_vk_clips_configured
+from youtube_uploader import is_youtube_configured
 from monetization import (
     BLOCKED_STATUS,
     block_unmonetized,
@@ -71,7 +77,7 @@ from monetization import (
 )
 from partner_link import resolve_partner_link
 from postcard import attach_partner_link, build_cozy_content, build_minimal_content
-from publishing import publish_post
+from publishing import is_ambiguous_delivery_error, publish_post
 from scraper import canonical_yandex_image_key, dedupe_image_urls, scrape_product
 from yandex_affiliate import (
     AffiliateAPIError,
@@ -779,6 +785,93 @@ def create_router(
             "• Telegram Bot API: 🟢 напрямую без прокси",
             parse_mode="HTML",
         )
+
+    def _build_ops_health_summary() -> str:
+        yt_ok = is_youtube_configured(
+            config.youtube_client_id,
+            config.youtube_client_secret,
+            config.youtube_refresh_token,
+        )
+        vk_ok = is_vk_clips_configured(config.vk_clips_token, config.vk_group_id)
+        outbox_dir = Path(config.daily_video_outbox_dir)
+        outbox_files = sorted(outbox_dir.glob("*.mp4")) if outbox_dir.is_dir() else []
+        recent = db.list_recent_video_uploads(limit=6)
+        try:
+            today_msk = datetime.now(ZoneInfo(config.timezone)).strftime("%Y-%m-%d")
+        except Exception:
+            today_msk = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        yt_today = db.count_youtube_uploads_for_date(today_msk)
+        slots_lbl = ", ".join(f"{hh:02d}:{mm:02d}" for hh, mm in config.daily_video_slots)
+        posts_24h = db.count_published_since(hours=24)
+        videos_24h = db.count_uploaded_videos_since(hours=24)
+        skips_24h = db.get_quality_skips_stats(hours=24)
+        health = db.get_pipeline_health()
+        ollama_state = health.get("ollama", {}).get("status", "fallback")
+        parser_state = health.get("parser", {}).get("status", "н/д")
+        skip_top = ", ".join(f"{k}={v}" for k, v in list((skips_24h.get("by_reason") or {}).items())[:3]) or "нет"
+
+        lines = [
+            "🎬 <b>Статус контент-завода @lovec_ym</b>",
+            f"• За 24ч: постов=<b>{posts_24h}</b> | видео выгружено=<b>{videos_24h}</b>",
+            f"• Отсевы качества (24ч): <b>{skips_24h.get('total', 0)}</b> ({html.escape(skip_top)})",
+            f"• Компоненты: парсер=<code>{html.escape(parser_state)}</code> | Ollama=<code>{html.escape(ollama_state)}</code>",
+            f"• Слоты видео: <b>{'включены' if config.daily_video_enabled else 'выключены'}</b> ({slots_lbl} МСК)",
+            f"• YouTube Shorts: {'🟢 заданы' if yt_ok else '⚪ не заданы'} | квота сегодня: <b>{yt_today}/{config.youtube_max_daily_uploads}</b>",
+            f"• VK Клипы (token+group_id): {'🟢 заданы' if vk_ok else '⚪ не заданы'}",
+            f"• Файлов в outbox: <b>{len(outbox_files)}</b> (<code>{html.escape(str(outbox_dir))}</code>)",
+            "",
+            "<b>Последние загрузки:</b>",
+        ]
+        if not recent:
+            lines.append("• записей пока нет")
+        else:
+            for row in recent:
+                lines.append(
+                    f"• <code>{html.escape(str(row['date_key']))}</code> [{html.escape(str(row['platform']))}]: "
+                    f"<b>{html.escape(str(row['status']))}</b> (попыток: {int(row.get('attempts') or 0)})"
+                )
+        raw_funnel = db.get_setting("last_organic_funnel_json", "").strip()
+        if raw_funnel:
+            try:
+                f_data = json.loads(raw_funnel)
+                fn = f_data.get("funnel") or {}
+                lines.append("")
+                lines.append(f"<b>Органическая воронка ({html.escape(str(f_data.get('synced_at_msk') or ''))} МСК):</b>")
+                for key, lbl in (("youtube", "YT Shorts"), ("vk", "VK Клипы")):
+                    b = fn.get(key) or {}
+                    v2j = f"{b['view_to_join_pct']:.2f}%" if b.get("view_to_join_pct") is not None else "н/д"
+                    j2c = f"{b['join_to_click_pct']:.2f}%" if b.get("join_to_click_pct") is not None else "н/д"
+                    views = b["views"] if b.get("views") is not None else "н/д"
+                    lines.append(
+                        f"• {lbl}: видео={b.get('videos', 0)}, просм={views}, вступл={b.get('joins', 0)}, "
+                        f"клики={b.get('clicks', 0)} ({v2j} / {j2c})"
+                    )
+            except Exception:
+                pass
+        return "\n".join(lines)
+
+    @router.message(Command("video_status"))
+    async def cmd_video_status(message: Message) -> None:
+        await message.answer(_build_ops_health_summary(), parse_mode="HTML")
+
+    @router.message(Command("health"))
+    async def cmd_health(message: Message) -> None:
+        await message.answer(_build_ops_health_summary(), parse_mode="HTML")
+
+    @router.message(Command("video_retry"))
+    async def cmd_video_retry(message: Message) -> None:
+        results = await retry_failed_video_uploads(db, config, force=True)
+        if not results:
+            await message.answer("ℹ️ Нет failed-роликов в outbox для повторной загрузки.")
+            return
+        lines = ["🔁 <b>Результат дозалива из outbox:</b>"]
+        for item in results:
+            err_part = f" ({html.escape(str(item['error'])[:80])})" if item.get("error") else ""
+            lines.append(
+                f"• <code>{html.escape(str(item['date_key']))}</code> [{html.escape(str(item['platform']))}]: "
+                f"<b>{html.escape(str(item['status']))}</b>{err_part}"
+            )
+        await message.answer("\n".join(lines), parse_mode="HTML")
 
     @router.message(Command("find_now"))
     async def cmd_find_now(message: Message) -> None:
@@ -1505,6 +1598,14 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
             )
             continue
 
+        current = db.get_post(post_id) if hasattr(db, "get_post") else post
+        if current and (
+            str(current.get("status") or "") == "published"
+            or (current.get("channel_message_id") is not None and str(current.get("channel_message_id")).strip() != "")
+        ):
+            logger.info("Отложенный пост #%s уже опубликован — повторная отправка пропущена", post_id)
+            continue
+
         try:
             sent = await send_post_content(
                 bot=bot,
@@ -1513,6 +1614,25 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
                 photo_ref=post.get("photo_ref") or "",
             )
         except Exception as exc:  # noqa: BLE001 — ошибка канала уходит в ретрай/алерт
+            if is_ambiguous_delivery_error(exc):
+                logger.error(
+                    "Неопределённый результат доставки отложенного поста #%s (%s) — повтор отключён во избежание дубля",
+                    post_id, type(exc).__name__,
+                )
+                db.update_post(
+                    post_id,
+                    status="failed",
+                    next_attempt_at=None,
+                    blocked_reason=f"неопределённый результат доставки (повтор отключён во избежание дубля): {exc}",
+                )
+                await send(
+                    bot,
+                    config,
+                    f"⚠️ Пост #{post_id}: неопределённый результат доставки в Telegram "
+                    f"(повтор отключён во избежание дубля): <code>{html.escape(str(exc))}</code>",
+                    alert=True,
+                )
+                continue
             logger.exception("Ошибка публикации отложенного поста #%s", post_id)
             retry_count = int(post.get("retry_count") or 0)
             if retry_count < len(delays):
@@ -1583,43 +1703,66 @@ async def run_auto_deal_cycle(
 
     finder = deals_fn or find_best_deals
     if deals_fn is None:
-        deals = await finder(config, db, limit=1, affiliate=affiliate)
+        deals = await finder(config, db, limit=3, affiliate=affiliate)
     else:
-        deals = await finder(config, db, limit=1)
+        deals = await finder(config, db, limit=3)
     if not deals:
         return 0
 
-    deal = deals[0]
     promo = _active_promo(db, config)
-    post_id = await build_and_render_cozy_post(
-        db,
-        config,
-        affiliate,
-        deal.as_post_info(promo_code=promo),
-        original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
-        normalized_key=deal.normalized_key,
-        affiliate_url=deal.affiliate_url,
-        erid=deal.erid,
-        price_check_status=PRICE_CHECK_VERIFIED,
-        verified_discount_pct=deal.discount_pct,
-        require_photo=True,
-        require_cc_link=affiliate.is_configured,
-    )
-    if not post_id:
-        return 0
-    post = db.get_post(post_id)
-    if not post:
-        return 0
+    for deal in deals:
+        guard_ok, guard_reason = await verify_deal_before_publish(
+            {
+                "title": deal.title,
+                "url": deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
+                "affiliate_url": deal.affiliate_url,
+                "normalized_key": deal.normalized_key,
+                "product_id": deal.product_id,
+                "price": deal.price,
+                "old_price": deal.old_price,
+                "discount_pct": deal.discount_pct,
+                "stock_amount": deal.stock_amount,
+                "stock_count": deal.stock_count,
+            },
+            db,
+            config,
+            check_http=(deals_fn is None),
+            check_dedup=True,
+        )
+        if not guard_ok:
+            logger.info("Автопоиск: пропуск '%s' (%s)", deal.title[:40], guard_reason)
+            continue
 
-    if config.auto_publish:
-        status = await publish_post(bot, db, config, post, send_post_content)
-        if status == "published":
+        post_id = await build_and_render_cozy_post(
+            db,
+            config,
+            affiliate,
+            deal.as_post_info(promo_code=promo),
+            original_url=deal.url or f"https://market.yandex.ru/product/{deal.product_id}",
+            normalized_key=deal.normalized_key,
+            affiliate_url=deal.affiliate_url,
+            erid=deal.erid,
+            price_check_status=PRICE_CHECK_VERIFIED,
+            verified_discount_pct=deal.discount_pct,
+            require_photo=True,
+            require_cc_link=affiliate.is_configured,
+        )
+        if not post_id:
+            continue
+        post = db.get_post(post_id)
+        if not post:
+            continue
+
+        if config.auto_publish:
+            status = await publish_post(bot, db, config, post, send_post_content)
+            if status == "published":
+                return post_id
+            await send_admin_preview(bot, config.admin_telegram_id, post)
             return post_id
+
         await send_admin_preview(bot, config.admin_telegram_id, post)
         return post_id
-
-    await send_admin_preview(bot, config.admin_telegram_id, post)
-    return post_id
+    return 0
 
 
 async def main() -> None:
@@ -1639,6 +1782,12 @@ async def main() -> None:
     dp.callback_query.middleware(admin_guard)
 
     dp.include_router(create_router(config, db, affiliate, llm))
+
+    @dp.chat_member()
+    async def on_chat_member_update(event: ChatMemberUpdated, **data: Any) -> None:
+        raw_update = data.get("event_update")
+        update_id = getattr(raw_update, "update_id", None)
+        handle_chat_member_update(event, db, config.channel_id, update_id=update_id)
 
     scheduler = AsyncIOScheduler(timezone=config.timezone)
     scheduler.add_job(
@@ -1672,11 +1821,37 @@ async def main() -> None:
             id=f"ny_gift_slot_{ny_slot.slot_id}",
             replace_existing=True,
         )
+    for slot_idx, (slot_h, slot_m) in enumerate(config.daily_video_slots, start=1):
+        scheduler.add_job(
+            run_daily_ny_video_job,
+            trigger=CronTrigger(hour=slot_h, minute=slot_m, timezone=config.timezone),
+            args=[bot, db, config],
+            kwargs={"slot_index": slot_idx},
+            id=f"daily_video_slot_{slot_idx}",
+            replace_existing=True,
+        )
     scheduler.add_job(
-        run_daily_ny_video_job,
-        trigger=CronTrigger(hour=NY_VIDEO_HOUR, minute=NY_VIDEO_MINUTE, timezone=config.timezone),
+        retry_failed_video_uploads,
+        trigger="interval",
+        minutes=30,
+        args=[db, config],
+        id="video_retry_job",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        sync_organic_to_adroi,
+        trigger="interval",
+        hours=3,
         args=[bot, db, config],
-        id="ny_daily_video_job",
+        id="sync_organic_adroi_job",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        autonomous_watchdog_job,
+        trigger="interval",
+        hours=6,
+        args=[bot, db, config],
+        id="autonomous_watchdog_job",
         replace_existing=True,
     )
     scheduler.start()
@@ -1690,7 +1865,7 @@ async def main() -> None:
         config.post_window_end,
     )
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "chat_member"])
     finally:
         scheduler.shutdown(wait=False)
         await bot.session.close()
