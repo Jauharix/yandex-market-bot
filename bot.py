@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime, time as dt_time, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -57,6 +58,7 @@ from market_research import (
 )
 from adroi_organic import handle_chat_member_update, sync_organic_to_adroi
 from deal_guard import autonomous_watchdog_job, verify_deal_before_publish
+from deal_metrics import start_click_server, telegram_post_text
 from new_year import (
     NEW_YEAR_SLOTS,
     NY_VIDEO_HOUR,
@@ -77,7 +79,7 @@ from monetization import (
 )
 from partner_link import resolve_partner_link
 from postcard import attach_partner_link, build_cozy_content, build_minimal_content
-from publishing import is_ambiguous_delivery_error, publish_post
+from publishing import after_telegram_publish, is_ambiguous_delivery_error, publish_post
 from scraper import canonical_yandex_image_key, dedupe_image_urls, scrape_product
 from yandex_affiliate import (
     AffiliateAPIError,
@@ -1610,7 +1612,7 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
             sent = await send_post_content(
                 bot=bot,
                 chat_id=config.channel_id,
-                text=post["post_text"],
+                text=telegram_post_text(db, config, post),
                 photo_ref=post.get("photo_ref") or "",
             )
         except Exception as exc:  # noqa: BLE001 — ошибка канала уходит в ретрай/алерт
@@ -1669,6 +1671,7 @@ async def process_scheduled_queue(bot: Bot, db: Database, config: Config, *, not
             blocked_reason="",
             next_attempt_at=None,
         )
+        await after_telegram_publish(db, config, post)
         await send(bot, config, f"🕒✅ Отложенный пост #{post_id} опубликован в канал!")
 
 
@@ -1769,6 +1772,9 @@ async def main() -> None:
     config = load_config()
     db = Database(config.db_path)
     db.init_db()
+    click_runner = await start_click_server(db, config)
+    if config.deal_click_base_url and click_runner is None:
+        config = replace(config, deal_click_base_url="")
 
     affiliate = YandexAffiliateClient(config)
     llm = build_llm_client(config)
@@ -1868,6 +1874,8 @@ async def main() -> None:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query", "chat_member"])
     finally:
         scheduler.shutdown(wait=False)
+        if click_runner is not None:
+            await click_runner.cleanup()
         await bot.session.close()
 
 

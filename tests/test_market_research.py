@@ -178,3 +178,73 @@ def test_evaluate_price_gate_on_stored_post() -> None:
     assert "рейтинг" in evaluate_price_gate({**good, "rating": 3.0}, cfg)[1]
     assert "отзывов" in evaluate_price_gate({**good, "reviews_count": 1}, cfg)[1]
     assert evaluate_price_gate({}, make_config(require_price_check=False))[0] is True
+
+
+@pytest.mark.parametrize("first_status", ["timeout", "429"])
+async def test_retry_only_wb_and_merge_other_prices(first_status):
+    calls = []
+
+    async def compare(**kwargs):
+        calls.append(kwargs["sources"])
+        if len(calls) == 1:
+            raw = make_result(wb=None, complete=False, statuses={
+                "wildberries": "timeout" if first_status == "timeout" else "blocked",
+                "yandex_market": "ok", "ozon": "ok",
+            })
+            if first_status == "429":
+                raw["source_outcomes"][0].update(error_code="rate_limited", retry_after_s=0.1)
+            return raw
+        return make_result(statuses={"wildberries": "ok"})
+
+    check = await compare_candidate("наушники", make_config(), compare_fn=compare, verify_fn=fake_verify)
+    assert calls == [["wildberries", "ozon", "yandex_market"], ["wildberries"]]
+    assert check.complete and check.ok
+    assert (check.ym_price, check.wb_price, check.ozon_price) == (600, 1190, 1050)
+
+
+async def test_wb_retry_respects_cooldown_and_preserves_partial_prices(caplog):
+    calls = []
+
+    async def compare(**kwargs):
+        calls.append(kwargs["sources"])
+        raw = make_result(complete=False, statuses={
+            "wildberries": "blocked", "yandex_market": "ok", "ozon": "ok",
+        })
+        raw["source_outcomes"][0].update(error_code="rate_limited", retry_after_s=60)
+        return raw
+
+    check = await compare_candidate("наушники", make_config(), compare_fn=compare)
+    assert len(calls) == 1
+    assert not check.complete and not check.ok
+    assert (check.ym_price, check.wb_price, check.ozon_price) == (600, None, 1050)
+    assert "сравнение неполное" in caplog.text
+
+
+async def test_wb_retry_stops_after_two_retries_on_timeouts(caplog):
+    from market_research import compare_with_wb_retry
+
+    calls = []
+
+    async def compare(**kwargs):
+        calls.append(kwargs["sources"])
+        raise TimeoutError
+
+    raw = await compare_with_wb_retry(
+        compare, query="наушники", sources=["wildberries"], per_source_limit=3, timeout=5,
+    )
+    assert calls == [["wildberries"]] * 3
+    assert raw["source_outcomes"][0]["status"] == "timeout"
+    assert not raw["complete"]
+    assert "Wildberries" in caplog.text
+
+
+async def test_builtin_wb_connector_sends_catalog_headers():
+    from wb_connector.server import _wb_client
+
+    async with _wb_client() as client:
+        request = client.build_request("GET", "https://search.wb.ru/")
+    assert request.headers["accept"].startswith("application/json")
+    assert request.headers["accept-language"].startswith("ru")
+    assert request.headers["origin"] == "https://www.wildberries.ru"
+    assert request.headers["referer"] == "https://www.wildberries.ru/"
+    assert request.headers["user-agent"].startswith("Mozilla/")

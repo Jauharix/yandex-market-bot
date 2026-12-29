@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+
+import httpx
 
 from config import Config
 
@@ -237,6 +240,104 @@ def evaluate_price_gate(post: dict[str, Any], config: Config) -> tuple[bool, str
     return True, ""
 
 
+def _wb_outcome(raw: Any) -> Any:
+    return next(
+        (outcome for outcome in (_get(raw, "source_outcomes", []) or [])
+         if _get(outcome, "source") == "wildberries"),
+        None,
+    )
+
+
+def _wb_retryable(outcome: Any) -> bool:
+    code = _get(outcome, "error_code")
+    return (
+        code in ("rate_limited", "timeout")
+        or _get(outcome, "status") == "timeout"
+        or (_get(outcome, "status") in ("blocked", "error")
+            and "429" in str(_get(outcome, "detail", "")))
+    )
+
+
+def _merge_wb_result(initial: Any, wb_result: Any, sources: list[str]) -> dict:
+    offers = [offer for offer in (_get(initial, "offers", []) or [])
+              if _get(offer, "source") != "wildberries"]
+    other_outcomes = [item for item in (_get(initial, "source_outcomes", []) or [])
+                      if _get(item, "source") != "wildberries"]
+    wb = _wb_outcome(wb_result)
+    if wb is not None and _get(wb, "status") == "ok":
+        offers.extend(offer for offer in (_get(wb_result, "offers", []) or [])
+                      if _get(offer, "source") == "wildberries")
+    outcomes = other_outcomes + ([wb] if wb is not None else [])
+    _, good_sources, bad_sources = classify_compare_response(initial)
+    good_sources = set(good_sources) - set(bad_sources) - {"wildberries"}
+    if wb is not None and _get(wb, "status") == "ok":
+        good_sources.add("wildberries")
+    return {
+        "offers": offers,
+        "source_outcomes": outcomes,
+        "sources_ok": sorted(good_sources),
+        "complete": good_sources == set(sources),
+    }
+
+
+async def compare_with_wb_retry(
+    compare_fn: CompareFn, *, query: str, sources: list[str], per_source_limit: int, timeout: float,
+) -> Any:
+    """Повторяет только WB. При исчерпании бюджета сохраняет частичное сравнение."""
+    async def fetch(selected: list[str], limit: float) -> Any:
+        try:
+            return await asyncio.wait_for(
+                compare_fn(query=query, sources=selected, per_source_limit=per_source_limit, in_stock_only=True),
+                timeout=limit,
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            status, code, wait = "timeout", "timeout", None
+        except httpx.HTTPStatusError as exc:
+            if selected != ["wildberries"] or exc.response.status_code != 429:
+                raise
+            status, code = "blocked", "rate_limited"
+            header = exc.response.headers.get("Retry-After", "").strip()
+            wait = float(header) if header.isascii() and header.isdigit() else (math.inf if header else None)
+        return {
+            "complete": False,
+            "source_outcomes": [
+                {"source": name, "status": status, "error_code": code, "retry_after_s": wait}
+                for name in selected
+            ],
+        }
+
+    initial = await fetch(sources, timeout)
+    wb_result = initial
+    wb = _wb_outcome(initial)
+    if not _wb_retryable(wb):
+        return initial
+    logger.warning("Wildberries: %s при сравнении %r", _get(wb, "error_code") or _get(wb, "status"), query)
+    deadline = asyncio.get_running_loop().time() + min(timeout, 15.0)
+    for exponent in range(2):
+        advised = _get(wb, "retry_after_s")
+        delay = max(0.5 * 2**exponent, advised if isinstance(advised, (int, float)) else 0)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if delay >= remaining:
+            break
+        await asyncio.sleep(delay)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        try:
+            wb_result = await fetch(["wildberries"], remaining / (2 - exponent))
+        except Exception as exc:
+            logger.warning("Wildberries: повтор сравнения %r прерван (%s)", query, type(exc).__name__)
+            break
+        wb = _wb_outcome(wb_result)
+        if not _wb_retryable(wb):
+            break
+
+    if _get(wb, "status") != "ok":
+        logger.warning("Wildberries: цена для %r недоступна; сравнение неполное", query)
+    # Ответ без outcome при повторе не должен затирать диагностику первой ошибки.
+    return _merge_wb_result(initial, wb_result if wb is not None else initial, sources)
+
+
 async def compare_candidate(
     query: str,
     config: Config,
@@ -256,14 +357,9 @@ async def compare_candidate(
             verify_fn = _compare_verify_offer
 
     try:
-        raw = await asyncio.wait_for(
-            compare_fn(
-                query=query,
-                sources=list(PRICE_SOURCES),
-                per_source_limit=config.compare_per_source_limit,
-                in_stock_only=True,
-            ),
-            timeout=config.price_check_timeout,
+        raw = await compare_with_wb_retry(
+            compare_fn, query=query, sources=list(PRICE_SOURCES),
+            per_source_limit=config.compare_per_source_limit, timeout=config.price_check_timeout,
         )
     except Exception as exc:  # noqa: BLE001 — сетевой/transport_down не должен ронять воронку
         logger.warning("compare_prices(%s) отказ источника цен: %s", query, exc)

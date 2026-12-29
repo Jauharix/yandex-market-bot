@@ -92,6 +92,10 @@ class Config:
     youtube_client_secret: str = ""
     youtube_refresh_token: str = ""
     youtube_channel_id: str = "UCZbzqvBgfGTYvTHkhVlv-oA"
+    vk_group_crosspost_enabled: bool = False
+    vk_group_token: str = ""
+    deal_click_base_url: str = ""
+    deal_click_port: int = 8080
     vk_clips_token: str = ""
     vk_group_id: str = ""
     vk_clips_wallpost: int = 1
@@ -286,6 +290,10 @@ def load_config() -> Config:
         youtube_client_secret=_env("YOUTUBE_CLIENT_SECRET"),
         youtube_refresh_token=_env("YOUTUBE_REFRESH_TOKEN"),
         youtube_channel_id=_env("YOUTUBE_CHANNEL_ID", "UCZbzqvBgfGTYvTHkhVlv-oA"),
+        vk_group_crosspost_enabled=_env_bool("VK_GROUP_CROSSPOST_ENABLED", False),
+        vk_group_token=_env("VK_GROUP_TOKEN"),
+        deal_click_base_url=_env("DEAL_CLICK_BASE_URL"),
+        deal_click_port=_env_int("DEAL_CLICK_PORT", 8080, 1),
         vk_clips_token=_env("VK_CLIPS_TOKEN"),
         vk_group_id=_env("VK_GROUP_ID"),
         vk_clips_wallpost=_env_int("VK_CLIPS_WALLPOST", 1, 0),

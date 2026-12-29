@@ -10,8 +10,10 @@ from typing import Any, Awaitable, Callable
 
 from config import Config
 from db import utc_now_iso
+from deal_metrics import mark_published, telegram_post_text
 from market_research import PRICE_CHECK_BLOCKED, evaluate_price_gate
 from monetization import BLOCKED_STATUS, block_unmonetized, check_monetization
+from vk_group import crosspost_deal
 
 logger = logging.getLogger("yanmarket_bot.publishing")
 
@@ -132,7 +134,7 @@ async def publish_post(
             sent = await sender(
                 bot=bot,
                 chat_id=config.channel_id,
-                text=post["post_text"],
+                text=telegram_post_text(db, config, post),
                 photo_ref=post.get("photo_ref") or "",
             )
             last_exc = None
@@ -191,5 +193,16 @@ async def publish_post(
         channel_message_id=getattr(sent, "message_id", None),
         blocked_reason="",
     )
+    await after_telegram_publish(db, config, post)
     await send(bot, config, f"✅ Пост #{post_id} опубликован в канал (ссылка партнёрская)")
     return "published"
+
+
+async def after_telegram_publish(db: Any, config: Config, post: dict[str, Any]) -> None:
+    mark_published(db, post, "telegram")
+    if not config.vk_group_crosspost_enabled:
+        return
+    try:
+        await crosspost_deal(db, config, post)
+    except Exception:
+        logger.exception("Сбой кросспостинга VK после публикации Telegram #%s", post["id"])

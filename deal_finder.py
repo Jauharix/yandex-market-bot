@@ -33,6 +33,7 @@ from market_research import (
     _get,
     best_offer,
     classify_compare_response,
+    compare_with_wb_retry,
 )
 from scraper import (
     canonical_yandex_image_key,
@@ -792,14 +793,9 @@ async def enrich_with_competitors(
     if compare_fn is not None:
         short_query = build_wb_compare_query(candidate.brand, candidate.title)
         try:
-            raw_cmp = await asyncio.wait_for(
-                compare_fn(
-                    query=short_query,
-                    sources=["wildberries"],
-                    per_source_limit=min(3, config.compare_per_source_limit),
-                    in_stock_only=True,
-                ),
-                timeout=config.price_check_timeout,
+            raw_cmp = await compare_with_wb_retry(
+                compare_fn, query=short_query, sources=["wildberries"],
+                per_source_limit=min(3, config.compare_per_source_limit), timeout=config.price_check_timeout,
             )
             cmp_status, ok_sources, failed_sources = classify_compare_response(raw_cmp)
             candidate.price_source_status = cmp_status
