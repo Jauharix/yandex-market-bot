@@ -289,7 +289,81 @@ class Database:
                 )
                 """
             )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS vk_group_posts (
+                    post_id INTEGER NOT NULL,
+                    group_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'sending',
+                    vk_post_id INTEGER,
+                    PRIMARY KEY (post_id, group_id),
+                    UNIQUE (group_id, vk_post_id)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS deal_post_metrics (
+                    post_id INTEGER NOT NULL,
+                    destination TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    token TEXT UNIQUE,
+                    target_url TEXT,
+                    clicks INTEGER NOT NULL DEFAULT 0,
+                    published_at TEXT,
+                    PRIMARY KEY (post_id, destination)
+                )
+            """)
             conn.commit()
+
+    def claim_vk_group_post(self, post_id: int, group_id: int) -> bool:
+        with self._connect() as conn, conn:
+            return conn.execute(
+                "INSERT OR IGNORE INTO vk_group_posts (post_id, group_id) VALUES (?, ?)",
+                (post_id, group_id),
+            ).rowcount == 1
+
+    def finish_vk_group_post(
+        self, post_id: int, group_id: int, status: str, vk_post_id: int | None = None,
+    ) -> None:
+        with self._connect() as conn, conn:
+            conn.execute(
+                """UPDATE vk_group_posts SET status = ?, vk_post_id = ?
+                   WHERE post_id = ? AND group_id = ? AND status = 'sending'""",
+                (status, vk_post_id, post_id, group_id),
+            )
+
+    def prepare_deal_metrics(
+        self, post_id: int, destination: str, format_name: str,
+        token: str | None, target_url: str | None,
+    ) -> str | None:
+        with self._connect() as conn, conn:
+            row = conn.execute(
+                """INSERT INTO deal_post_metrics (post_id, destination, format, token, target_url)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (post_id, destination) DO UPDATE SET
+                     format = excluded.format, token = COALESCE(deal_post_metrics.token, excluded.token),
+                     target_url = excluded.target_url
+                   RETURNING token""",
+                (post_id, destination, format_name, token, target_url),
+            ).fetchone()
+            return row["token"]
+
+    def mark_deal_published(self, post_id: int, destination: str) -> None:
+        with self._connect() as conn, conn:
+            conn.execute(
+                """UPDATE deal_post_metrics SET published_at = COALESCE(published_at, ?)
+                   WHERE post_id = ? AND destination = ?""",
+                (utc_now_iso(), post_id, destination),
+            )
+
+    def record_deal_click(self, token: str) -> str | None:
+        with self._connect() as conn, conn:
+            row = conn.execute(
+                """UPDATE deal_post_metrics SET
+                       clicks = clicks + CASE WHEN published_at IS NULL THEN 0 ELSE 1 END
+                   WHERE token = ? AND target_url IS NOT NULL
+                   RETURNING target_url""",
+                (token,),
+            ).fetchone()
+            return row["target_url"] if row else None
 
     def find_duplicates(self, normalized_key: str) -> list[dict[str, Any]]:
         if not normalized_key:

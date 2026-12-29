@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import html
+import math
 import re
 from typing import Any
 
@@ -55,8 +56,9 @@ def _parse_int_price(value: Any) -> int | None:
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)):
-        num = int(round(float(value)))
-        return num if num > 0 else None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return round(value) or None
     text = re.sub(r"[^\d.,]", "", str(value).replace("\u00a0", "").replace(" ", ""))
     if not text:
         return None
